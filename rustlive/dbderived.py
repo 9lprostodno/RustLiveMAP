@@ -1,0 +1,103 @@
+"""Rust Live Map: производные таблицы базы статистики — игроки по вайпам и готовые сессии.
+
+Источник истины — таблица events. Эти таблицы её копии для быстрых запросов: при приёме события они обновляются
+в той же транзакции, а после операций над вайпами (граница, слияние, смена начала) пересчитываются заново."""
+
+DERIVED_SQL = """
+    -- кто и когда встречался в событиях вайпа (первое и последнее событие игрока в вайпе)
+    CREATE TABLE IF NOT EXISTS player_wipe(
+        wipe_id INTEGER NOT NULL, sid TEXT NOT NULL, first_ts REAL NOT NULL, last_ts REAL NOT NULL,
+        PRIMARY KEY (wipe_id, sid)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS ix_pw_sid ON player_wipe(sid);
+    -- сессии: заход -> выход (leave_ts пуст, пока игрок в игре или выход не зафиксирован)
+    CREATE TABLE IF NOT EXISTS sessions(
+        id INTEGER PRIMARY KEY, sid TEXT NOT NULL, wipe_id INTEGER NOT NULL,
+        join_ts REAL NOT NULL, leave_ts REAL, reason TEXT);
+    CREATE INDEX IF NOT EXISTS ix_sess_sid ON sessions(sid, join_ts);
+    CREATE INDEX IF NOT EXISTS ix_sess_w ON sessions(wipe_id, join_ts);
+    CREATE INDEX IF NOT EXISTS ix_sess_open ON sessions(sid) WHERE leave_ts IS NULL;
+    DROP VIEW IF EXISTS v_sessions;
+    CREATE VIEW v_sessions AS
+        SELECT sid, wipe_id, join_ts, leave_ts, leave_ts - join_ts AS secs, reason FROM sessions
+        WHERE leave_ts IS NOT NULL AND leave_ts - join_ts BETWEEN 0 AND 604800;
+"""
+
+MAX_SESSION = 604800
+
+
+class DerivedStore:
+    """Методы StatsDB: пересчёт и обновление производных таблиц (примесь: нужны self.db, self.lock)."""
+
+    _open_sessions = None        # sid -> id открытой сессии (заход без выхода)
+
+    def rebuild_derived(self):
+        """Полный пересчёт player_wipe и sessions из events (одной транзакцией)."""
+        with self.lock:
+            db = self.db
+            db.execute("BEGIN")
+            try:
+                db.execute("DELETE FROM player_wipe")
+                db.execute(
+                    "INSERT INTO player_wipe(wipe_id, sid, first_ts, last_ts) "
+                    "SELECT wipe_id, s, MIN(ts), MAX(ts) FROM ("
+                    " SELECT wipe_id, a AS s, ts FROM events WHERE a IS NOT NULL AND kind!='report'"
+                    " UNION ALL SELECT wipe_id, b, ts FROM events WHERE b IS NOT NULL AND kind!='report')"
+                    " GROUP BY wipe_id, s")
+                db.execute("DELETE FROM sessions")
+                db.execute(
+                    "INSERT INTO sessions(sid, wipe_id, join_ts, leave_ts, reason) "
+                    "SELECT sid, wipe_id, join_ts, CASE WHEN nk='disc' THEN leave_ts END, "
+                    "       CASE WHEN nk='disc' THEN reason END FROM ("
+                    " SELECT a AS sid, wipe_id, kind, ts AS join_ts,"
+                    "        LEAD(ts) OVER (PARTITION BY a ORDER BY ts, id) AS leave_ts,"
+                    "        LEAD(kind) OVER (PARTITION BY a ORDER BY ts, id) AS nk,"
+                    "        LEAD(cause) OVER (PARTITION BY a ORDER BY ts, id) AS reason"
+                    " FROM events WHERE kind IN ('join','disc') AND a IS NOT NULL)"
+                    " WHERE kind='join' AND (nk='disc' OR nk IS NULL)")
+                db.execute("COMMIT")
+            except Exception:
+                try:
+                    db.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            self._open_sessions = None
+            self.version += 1
+
+    def drop_derived(self, wipe_id=None):
+        """Убрать производные строки вайпа (или все) — когда удалены сами события."""
+        with self.lock:
+            for t in ("player_wipe", "sessions"):
+                if wipe_id is None:
+                    self.db.execute(f"DELETE FROM {t}")
+                else:
+                    self.db.execute(f"DELETE FROM {t} WHERE wipe_id=?", (wipe_id,))
+            self._open_sessions = None
+
+    def _open_map(self):
+        if self._open_sessions is None:
+            self._open_sessions = {sid: i for sid, i in self.db.execute(
+                "SELECT sid, MAX(id) FROM sessions WHERE leave_ts IS NULL GROUP BY sid")}
+        return self._open_sessions
+
+    def derive_event(self, ts, wid, ev):
+        """Обновить производные таблицы по только что записанному новому событию."""
+        db = self.db
+        if ev.kind != "report":
+            for sid in (ev.a, ev.b):
+                if sid:
+                    db.execute(
+                        "INSERT INTO player_wipe(wipe_id, sid, first_ts, last_ts) VALUES(?,?,?,?) "
+                        "ON CONFLICT(wipe_id, sid) DO UPDATE SET first_ts=min(first_ts, excluded.first_ts), "
+                        "last_ts=max(last_ts, excluded.last_ts)", (wid, sid, ts, ts))
+        if ev.kind == "join" and ev.a:
+            opn = self._open_map()
+            old = opn.pop(ev.a, None)
+            if old is not None:            # новый заход без выхода между ними: прошлый заход сессией не считается
+                db.execute("DELETE FROM sessions WHERE id=?", (old,))
+            opn[ev.a] = db.execute("INSERT INTO sessions(sid, wipe_id, join_ts) VALUES(?,?,?)",
+                                   (ev.a, wid, ts)).lastrowid
+        elif ev.kind == "disc" and ev.a:
+            sid_row = self._open_map().pop(ev.a, None)
+            if sid_row is not None:
+                db.execute("UPDATE sessions SET leave_ts=?, reason=? WHERE id=?", (ts, ev.cause, sid_row))
