@@ -4,6 +4,8 @@
 
 ## [Не выпущено]
 
+## [1.3.1] — 2026-12-11
+
 ### Изменено
 - Окно подстраивается под экран: на мониторах до Full HD включительно (с учётом масштаба Windows) при первом
   запуске открывается развёрнутым. Размер и положение окна запоминаются; окно и плавающие панели возвращаются
@@ -75,7 +77,8 @@
 
 - Первый релиз для Windows 10/11 (64 бита).
 
-[Не выпущено]: https://github.com/9lprostodno/RustLiveMAP/compare/v1.3.0...HEAD
+[Не выпущено]: https://github.com/9lprostodno/RustLiveMAP/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/9lprostodno/RustLiveMAP/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/9lprostodno/RustLiveMAP/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/9lprostodno/RustLiveMAP/compare/v1.0.0...v1.2.1
 [1.0.0]: https://github.com/9lprostodno/RustLiveMAP/releases/tag/v1.0.0
