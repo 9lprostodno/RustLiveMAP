@@ -35,10 +35,24 @@ jobs:
         with:
           name: RustLiveMap-exe
           path: dist/RustLiveMap.exe
+      - name: Текст релиза из CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          echo "REL_NAME=Rust Live Map $ver" >> "$GITHUB_ENV"
+          {
+            echo "**Скачать:** \`RustLiveMap.exe\` ниже. Портативная программа для Windows 10/11 (64 бита), установка не нужна."
+            echo "Настройки и данные хранятся рядом с exe (\`config.json\` и папка \`data\`). Не передавайте их другим: там пароли и данные игроков."
+            echo
+            awk -v v="$ver" '$0 ~ "^## \\[" v "\\]" {f=1; next} f && /^## \[/ {exit} f' CHANGELOG.md
+          } > release_notes.md
+          cat release_notes.md
       - name: Прикрепить к релизу
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ env.REL_NAME }}
+          body_path: release_notes.md
           files: dist/RustLiveMap.exe
           draft: true
-          generate_release_notes: true
