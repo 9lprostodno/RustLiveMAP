@@ -173,7 +173,8 @@ build_exe.bat
 ```
 
 Результат — `dist\RustLiveMap.exe`, один файл (PyInstaller `--onefile --noconsole`).
-При публикации тега `v*` exe собирается автоматически в [GitHub Actions](.github/workflows/build.yml) и прикрепляется к релизу.
+Exe также собирается в [GitHub Actions](.github/workflows/build.yml): **Actions → «Сборка exe» → Run workflow**.
+Если указать версию (например `1.3.0`), появится черновик релиза с exe и текстом из `CHANGELOG.md`. Остаётся проверить его и нажать **Publish**.
 
 ## Тесты
 
