@@ -1,0 +1,22 @@
+name: 💡 Идея
+description: Предложить новую возможность или улучшение
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает
+      description: Что неудобно сейчас, в какой ситуации нужна новая возможность.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Как это могло бы работать
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Другие варианты
+      description: Как вы решаете задачу сейчас (плагины, другие программы).

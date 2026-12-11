@@ -1,0 +1,54 @@
+name: 🐞 Ошибка
+description: Программа работает не так, как ожидалось
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за сообщение! **Не прикладывайте** `config.json`, папку `data` и данные с паролями, IP-адресами или SteamID игроков.
+  - type: input
+    id: version
+    attributes:
+      label: Версия программы
+      placeholder: "1.2.1 или коммит, если запускаете из исходников"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Windows
+      options: ["Windows 11", "Windows 10", "Другая"]
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: Где работает сервер
+      options: ["На этом ПК (запускается программой)", "На другом ПК в сети", "На хостинге / VPS", "Не важно"]
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги для воспроизведения
+      placeholder: |
+        1. Открыть …
+        2. Нажать …
+        3. Увидеть …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Что ожидали и что получилось
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: error.log / stalls.log
+      description: Файлы лежат рядом с exe. Вставьте нужный фрагмент.
+      render: text
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Скриншоты
+      description: Перетащите сюда картинки. Замажьте IP-адреса, SteamID и пароли.

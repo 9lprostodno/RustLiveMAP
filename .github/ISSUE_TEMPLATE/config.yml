@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🔒 Уязвимость
+    url: https://github.com/9lprostodno/RustLiveMAP/security/advisories/new
+    about: Сообщите о проблеме безопасности приватно, а не в публичном issue.
+  - name: 📖 README и частые вопросы
+    url: https://github.com/9lprostodno/RustLiveMAP#частые-вопросы
+    about: Подключение по RCON, загрузка карты, HP игроков, антивирус.
