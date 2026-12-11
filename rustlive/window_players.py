@@ -346,6 +346,7 @@ class PlayersMixin:
         menu.addAction("📋 Копировать SteamID", lambda: QApplication.clipboard().setText(sid))
         menu.addAction("🌐 Профиль в Steam",
                        lambda: QDesktopServices.openUrl(QUrl(f"https://steamcommunity.com/profiles/{sid}")))
+        self.add_moderation_menu(menu, sid, name, p is not None)
         menu.exec(table.viewport().mapToGlobal(pos))
 
     def _tp_arg(self, p):

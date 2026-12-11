@@ -107,6 +107,7 @@ DEFAULT_CONFIG = {
     "ftp_pass": "",
     "ftp_tls": False,       # FTPS (явный TLS)
     "show_monuments": False,  # подписи монументов на карте (правый клик по карте)
+    "mutes": {},            # временные муты чата: SteamID -> когда снять (unix-время); снимает программа
     "tasks": [],            # задания: команды в консоль по расписанию (у каждого сервера свои)
     "update_api_url": "",   # API проверки обновлений Rust ("" — по умолчанию api.steamcmd.net)
     "local_server": False,  # сервер на этом ПК: программа сама запускает и останавливает RustDedicated
@@ -127,7 +128,7 @@ DEFAULT_CONFIG = {
 # настройки, которые принадлежат конкретному серверу (остальное — общие настройки интерфейса)
 PROFILE_KEYS = ("rcon_host", "rcon_port", "rcon_password", "world_size", "map_path", "map_seed",
                 "srv_dir", "srv_proto", "srv_ftp", "srv_root", "ssh_key", "ssh_hostkey",
-                "ftp_host", "ftp_port", "ftp_user", "ftp_pass", "ftp_tls", "tasks", "update_api_url",
+                "ftp_host", "ftp_port", "ftp_user", "ftp_pass", "ftp_tls", "tasks", "mutes", "update_api_url",
                 "local_server", "ls_root", "ls_params", "ls_extra",
                 "ls_steamcmd", "ls_update", "ls_validate", "ls_autorestart", "ls_autostart")
 
