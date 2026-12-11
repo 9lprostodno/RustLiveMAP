@@ -3,6 +3,7 @@
 import time
 from PySide6.QtWidgets import QBoxLayout, QDialog, QMessageBox
 
+from . import icons
 from .config import (
     save_config,
 )
@@ -31,7 +32,7 @@ class StatusMixin:
         h = int(hours) % 24
         m = int((hours - int(hours)) * 60)
         icon = "☀" if 6 <= hours < 19 else "🌙"
-        self.time_label.setText(f"{icon} {h:02d}:{m:02d}")
+        self.time_label.setText(f"{icons.img(icon, font=self.time_label.font())} {h:02d}:{m:02d}")
 
     # ---------- RCON ----------
     def open_settings(self, ask_folder=False, mode=None):
@@ -76,11 +77,11 @@ class StatusMixin:
     def start_rcon(self):
         self.stop_rcon()
         if not self.rcon_configured():      # чистый запуск: не долбим сеть без настроек
-            self.rcon_label.setText("RCON: не настроен — откройте «⚙ Настройки» и укажите адрес и пароль")
+            self.rcon_label.setText("RCON: не настроен — откройте «Настройки» и укажите адрес и пароль")
             self.rcon_label.setStyleSheet("color: #f0a030;")
             return
         if self.ls_enabled() and not self.ls_state():     # сервер на этом ПК не запущен — не стучимся в закрытый порт
-            self.rcon_label.setText("Сервер не запущен — нажмите «▶ Запустить сервер»")
+            self.rcon_label.setText("Сервер не запущен — нажмите «Запустить сервер»")
             self.rcon_label.setStyleSheet("color: #f0a030;")
             return
 
@@ -114,7 +115,7 @@ class StatusMixin:
             self.chat_worker.host_seen.connect(self.on_host_seen)
             self.chat_worker.start()
 
-        self.a_conn.setText("⏹ Отключиться")
+        icons.set_text(self.a_conn, "⏹ Отключиться")
 
     def stop_rcon(self):
         workers = [w for w in (self.rcon, self.bases_worker, self.teams_worker, self.chat_worker) if w]
@@ -126,7 +127,7 @@ class StatusMixin:
         self.bases_worker = None
         self.teams_worker = None
         self.chat_worker = None
-        self.a_conn.setText("🔌 Подключиться")
+        icons.set_text(self.a_conn, "🔌 Подключиться")
 
     def reposition_hud(self):
         # Зовётся и на каждый шаг прокрутки карты: ничего не делаем, если плашки уже на месте.
@@ -193,9 +194,9 @@ class StatusMixin:
         pc = "#39d353" if pf["proc"] < 60 else "#f0c040" if pf["proc"] < 200 else "#ff6b6b"
         perf = (f" &nbsp;·&nbsp; <span style='color:{pc}'>⚡ {pf['proc']:.0f} мс</span> "
                 f"<span style='color:#999'>↓{pf['pl_kb']:.0f} КБ</span>") if self.players else ""
-        self.info_label.setText(
+        self.info_label.setText(icons.rich(
             f"<span style='color:{v['fc']}'>🖥 {v['fps']:.0f} FPS</span> &nbsp;·&nbsp; ⏱ {fmt_uptime(v['up'])} &nbsp;·&nbsp; "
-            f"<span style='color:{v['mc']}'>🧠 {fmt_mem(v['mem'])}</span>{perf}&nbsp;")
+            f"<span style='color:{v['mc']}'>🧠 {fmt_mem(v['mem'])}</span>{perf}&nbsp;", font=self.info_label.font()))
         self.info_label.show()
         self.info_label.setToolTip(
             f"{v['head']}\n{v['mem_line']}\n{v['tail']}\n"

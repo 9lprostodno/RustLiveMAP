@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
+from . import icons
 from . import localserver as LS
 from . import steamsetup as SS
 from .config import map_output, pdir, save_config
@@ -67,19 +68,19 @@ class LocalServerMixin:
         st = self.ls_state()
         self.a_srv.setEnabled(True)
         if self._ls_stop is not None:
-            self.a_srv.setText("⏳ Останавливается…")
+            icons.set_text(self.a_srv, "⏳ Останавливается…")
             self.a_srv.setEnabled(False)
         elif self._ls_phase == "update":
-            self.a_srv.setText("⏳ Обновление… " + (self._ls_prog or "") + " (отмена)")
+            icons.set_text(self.a_srv, "⏳ Обновление… " + (self._ls_prog or "") + " (отмена)")
             self.a_srv.setToolTip("Идёт обновление через steamcmd. Нажмите, чтобы отменить запуск.")
         elif self._ls_restart_at is not None:
-            self.a_srv.setText("↻ Перезапуск через %d с (отмена)" % max(0, int(self._ls_restart_at - time.time())))
+            icons.set_text(self.a_srv, "↻ Перезапуск через %d с (отмена)" % max(0, int(self._ls_restart_at - time.time())))
             self.a_srv.setToolTip("Сервер завершился. Нажмите, чтобы отменить автоперезапуск.")
         elif st:
-            self.a_srv.setText("⏹ Остановить сервер")
+            icons.set_text(self.a_srv, "⏹ Остановить сервер")
             self.a_srv.setToolTip(f"Сервер запущен (PID {st['pid']}). Остановка: save и quit по RCON.")
         else:
-            self.a_srv.setText("▶ Запустить сервер")
+            icons.set_text(self.a_srv, "▶ Запустить сервер")
             self.a_srv.setToolTip("Запустить сервер на этом компьютере (параметры — в «Настройках»)")
 
     def _ls_say(self, text, typ="Cmd"):

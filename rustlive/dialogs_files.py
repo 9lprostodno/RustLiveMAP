@@ -10,6 +10,7 @@ from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout
 
+from . import icons
 from .fsbackend import BaseFs, LocalFs, make_backend, proto_of
 from .uifit import fit_window
 
@@ -200,7 +201,7 @@ class ServerFilesDialog(QDialog):
         self._job = None
         self._busy = False
 
-        self.btn_up = QPushButton("⬆")
+        self.btn_up = icons.apply(QPushButton("⬆"))
         self.btn_up.setToolTip("На уровень выше (Backspace)")
         self.btn_up.setFixedWidth(36)
         self.btn_up.clicked.connect(self.go_up)
@@ -227,14 +228,14 @@ class ServerFilesDialog(QDialog):
         self.status.setWordWrap(True)
 
         # на виду только самое частое; остальное (правка, переименование, новая папка, обновление) — по правому клику
-        self.btn_down = QPushButton("⬇ Скачать")
+        self.btn_down = icons.apply(QPushButton("⬇ Скачать"))
         self.btn_down.clicked.connect(self.download)
-        self.btn_up_load = QPushButton("⬆ Загрузить")
+        self.btn_up_load = icons.apply(QPushButton("⬆ Загрузить"))
         um = QMenu(self.btn_up_load)
         um.addAction("Файлы…", self.upload_files)
         um.addAction("Папку…", self.upload_folder)
         self.btn_up_load.setMenu(um)
-        self.btn_del = QPushButton("🗑 Удалить")
+        self.btn_del = icons.apply(QPushButton("🗑 Удалить"))
         self.btn_del.clicked.connect(self.delete)
         self.btns = [self.btn_down, self.btn_up_load, self.btn_del]
         row = QHBoxLayout()
@@ -272,6 +273,7 @@ class ServerFilesDialog(QDialog):
         m.addAction("📁 Новая папка", self.make_dir)
         m.addSeparator()
         m.addAction("⟳ Обновить", self.refresh)
+        icons.apply_menu(m)
         m.exec(self.table.viewport().mapToGlobal(pos))
 
     def reject(self):
@@ -325,7 +327,9 @@ class ServerFilesDialog(QDialog):
             self.entries = sort_entries(entries)
             self.table.setRowCount(len(self.entries))
             for r, e in enumerate(self.entries):
-                it = QTableWidgetItem(("📁 " if e.is_dir else "") + e.name)
+                it = QTableWidgetItem(e.name)
+                if e.is_dir:
+                    it.setIcon(icons.icon("📁"))
                 it.setData(Qt.ItemDataRole.UserRole, e.name)
                 self.table.setItem(r, 0, it)
                 self.table.setItem(r, 1, QTableWidgetItem("" if e.is_dir else fmt_size(e.size)))
@@ -472,7 +476,7 @@ class ServerFilesDialog(QDialog):
         sel = self.selected()
         if not sel:
             return self.say("Выберите, что удалить.", True)
-        names = [("📁 " if e.is_dir else "") + e.name for e in sel]
+        names = [e.name + ("/" if e.is_dir else "") for e in sel]
         text = "Удалить с сервера:\n  " + "\n  ".join(names[:12]) + ("\n  …" if len(names) > 12 else "")
         if any(e.is_dir for e in sel):
             text += "\n\nПапки удаляются вместе со всем содержимым."

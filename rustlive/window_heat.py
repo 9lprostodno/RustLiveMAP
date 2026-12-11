@@ -22,7 +22,7 @@ class HeatMixin:
     # ---- Heatmap ----
     def _heat_btn_text(self):
         names = {"off": "🔥 Heatmap", "move": "🔥 Heatmap: движение", "pvp": "🔥 Heatmap: PvP"}
-        self._tb_set_text(self.heat_btn, names.get(self.cfg.get("heat_mode", "off"), "🔥 Heatmap"))   # в узком окне — «🔥»
+        self._tb_set_text(self.heat_btn, names.get(self.cfg.get("heat_mode", "off"), "🔥 Heatmap"))   # в узком окне — только значок
 
     def set_heat_mode(self, mode):
         self.cfg["heat_mode"] = mode
@@ -97,7 +97,7 @@ class HeatMixin:
                     if mode in ("move", "player") else "убийств игрок→игрок с координатами за период нет")
             self.heat_label.setText(f"  Heatmap ({what}): {hint}")
         elif mode == "player":
-            self.heat_label.setText(f"  🔥 {what}, клеток {res['n']}")
+            self.heat_label.setText(f"  Heatmap: {what}, клеток {res['n']}")
         elif mode == "pvp":
             self.heat_label.setText(f"  Heatmap PvP: убийств {res['sum']}")
         else:

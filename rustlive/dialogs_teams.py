@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QTextBrowser, QVBoxLayout, QWidget,
 )
 
+from . import icons
 from .gamedata import team_color
 from .uifit import fit_window
 
@@ -86,10 +87,11 @@ class TeamDialog(QDialog):
         self.table.setRowCount(len(members))
         for r, (sid, leader) in enumerate(members):
             on = sid in online
-            name = st.name_of(sid) + ("  👑" if leader else "")
-            a = QTableWidgetItem(name)
+            a = QTableWidgetItem(st.name_of(sid))
+            if leader:                                   # 👑 — лидер команды
+                a.setIcon(icons.icon("👑"))
             a.setData(Qt.ItemDataRole.UserRole, sid)
-            a.setToolTip(sid)
+            a.setToolTip(f"{sid}\nЛидер команды" if leader else sid)
             b = QTableWidgetItem("● онлайн" if on else "офлайн")
             b.setForeground(QBrush(QColor("#39d353" if on else "#888888")))
             self.table.setItem(r, 0, a)

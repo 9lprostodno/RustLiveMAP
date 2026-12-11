@@ -6,6 +6,7 @@ from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtWidgets import QApplication, QHeaderView, QMenu, QTableWidgetItem
 
+from . import icons
 from .config import (
     save_config,
 )
@@ -346,6 +347,7 @@ class PlayersMixin:
         menu.addAction("📋 Копировать SteamID", lambda: QApplication.clipboard().setText(sid))
         menu.addAction("🌐 Профиль в Steam",
                        lambda: QDesktopServices.openUrl(QUrl(f"https://steamcommunity.com/profiles/{sid}")))
+        icons.apply_menu(menu)
         menu.exec(table.viewport().mapToGlobal(pos))
 
     def _tp_arg(self, p):

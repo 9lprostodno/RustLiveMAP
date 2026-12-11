@@ -3,6 +3,7 @@
 import html
 import time
 
+from . import icons
 from .events import (
     CAT_STYLE,
     ENV_NAMES,
@@ -195,8 +196,8 @@ class CardsMixin:
             ("Жизнь средняя / макс.",
              f"{self._fmt_long(avg_life)} / {self._fmt_long(st['life_max'])}" if st["life_n"] else "—"),
             ("Убито NPC / животных", f"{st['npc']}  ({top_text(st['npc_types'])})" if st["npc"] else "0"),
-            ("Смертей всего", f"{deaths_all}  (⚔ {st['deaths_pvp']} · 💀 {st['suicides'] + other_total}"
-                              f" · 🐺 {ent_total})"),
+            ("Смертей всего", icons.rich(f"{deaths_all}  (⚔ {st['deaths_pvp']} · 💀 {st['suicides'] + other_total}"
+                                         f" · 🐺 {ent_total})")),
             ("&nbsp;&nbsp;↳ суицид", f"{st['suicides']} (быстрых &lt;2 мин: {st['quick_suic']})"),
             ("&nbsp;&nbsp;↳ от животных / NPC / техники",
              top_text({PVE_NAMES.get(k, k): v for k, v in st["ent_deaths"].items()})),
@@ -251,19 +252,18 @@ class CardsMixin:
             idx = n_ev - 1 - ri
             bg = " background-color:#4a4420;" if idx == hl else ""
             cat, label = event_info(kind, oname, extra)
-            glyph, color = CAT_STYLE[cat]
-            if kind == "kill":
-                color = "#39d353"
+            glyph, _color = CAT_STYLE[cat]
+            tcolor = "color:#39d353;" if kind == "kill" else ""        # убил — зелёным (значок цветной сам по себе)
             text = html.escape(label)
             if kind in ("kill", "death"):
                 text += " " + self._plink(oname, osid)
             when = time.strftime("%d.%m %H:%M:%S", time.localtime(ts))
             pos = grid_ref(x, z, world) if x is not None and z is not None else ""
             rows.append(
-                f"<tr><td style='color:{color};padding-right:6px;{bg}'><a name='ev{idx}'></a>{glyph}</td>"
-                f"<td style='color:#999;padding:2px 8px 2px 0;{bg}'>{when}</td><td style='{bg}'>{text}</td>"
+                f"<tr><td style='padding-right:6px;{bg}'><a name='ev{idx}'></a>{icons.img(glyph)}</td>"
+                f"<td style='color:#999;padding:2px 8px 2px 0;{bg}'>{when}</td><td style='{tcolor}{bg}'>{text}</td>"
                 f"<td style='color:#999;padding-left:8px;{bg}'>{pos}</td></tr>")
-        legend = "⚔ PvP (зелёный — убил) · 💀 суицид / среда · 🐺 NPC, животные, техника"
+        legend = icons.rich("⚔ PvP (зелёный — убил) · 💀 суицид / среда · 🐺 NPC, животные, техника")
         head = (f"<p style='color:#999;margin:0 0 4px 0'>{legend}<br>"
                 f"Последние {len(rows)} событий (новые сверху, справа — квадрат)</p>")
         return head + "<table>" + "".join(rows) + "</table>"

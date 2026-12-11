@@ -8,14 +8,14 @@ if not exist .venv (
 )
 call .venv\Scripts\activate.bat || goto :err
 python -m pip install --upgrade pip
-pip install PySide6 websocket-client rust-map-parser paramiko pyinstaller || goto :err
+pip install -r requirements.txt pyinstaller || goto :err
 
 pyinstaller --noconfirm --clean --noconsole --onefile ^
     --name RustLiveMap ^
     --icon icon.ico ^
-    --add-data "icon.png;." ^
+    --add-data "icon.png;." --add-data "assets/fluent-emoji;assets/fluent-emoji" ^
     --collect-all rustmap_parser ^
-    --hidden-import paramiko ^
+    --hidden-import paramiko --hidden-import PySide6.QtSvg ^
     --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets ^
     --exclude-module PySide6.Qt3DCore --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml ^
     --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtCharts ^

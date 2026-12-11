@@ -13,6 +13,21 @@ assert U.compact_text("HP (нет данных)") == "HP (нет данных)"
 assert U.compact_text("⋯") == "⋯"
 assert U.compact_text("") == ""
 
+# цветные значки: эмодзи в начале текста -> значок + подпись; у каждого эмодзи есть SVG в assets/fluent-emoji
+import rustlive.icons as I
+from pathlib import Path
+assert I.split("🔌 Подключиться") == ("🔌", "Подключиться")
+assert I.split("🗺\ufe0f Карта") == ("🗺", "Карта")
+assert I.split("⬆") == ("⬆", "")
+assert I.split("↻ Перезапуск через 5 с") == (None, "↻ Перезапуск через 5 с")     # символ без значка — как был
+assert I.split("Имена") == (None, "Имена")
+assert I.split("🔥Heatmap") == (None, "🔥Heatmap")                               # значок только отдельным словом
+assert I.name_of("✎") == I.name_of("✏") == "pencil" and I.name_of("fire") == "fire" and I.name_of("x") is None
+_assets = Path(sys.argv[1]) / "assets" / "fluent-emoji"
+_missing = [n for n in set(I.EMOJI.values()) if not (_assets / f"{n}.svg").is_file()]
+assert not _missing, _missing
+assert (_assets / "LICENSE").is_file()
+
 
 class Size:
     def __init__(self, w, h): self.w, self.h = w, h

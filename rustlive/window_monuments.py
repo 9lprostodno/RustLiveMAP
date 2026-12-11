@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMessageBox
 
+from . import icons
 from .config import (
     map_output,
     maps_dir,
@@ -39,7 +40,7 @@ class MonumentsMixin:
         self._upgrade_pending = False
         self._map_retries = 0
         self._upgrades = 0
-        self.a_monuments = QAction("🏷 Подписи монументов", self, checkable=True)
+        self.a_monuments = icons.apply(QAction("🏷 Подписи монументов", self, checkable=True))
         self.a_monuments.setChecked(bool(self.cfg.get("show_monuments")))
         self.a_monuments.setToolTip("Названия монументов на карте (берутся из файла .map)")
         self.a_monuments.triggered.connect(self.toggle_monuments)
@@ -112,10 +113,10 @@ class MonumentsMixin:
     def _map_menu_texts(self):
         """Пункт «Обновить карту» подсказывает, откуда она возьмётся: из папки сервера или командой сервера."""
         if self.map_source_set():
-            self.a_map_update.setText("🗺 Обновить карту (из папки сервера)")
+            icons.set_text(self.a_map_update, "🗺 Обновить карту (из папки сервера)")
             self.a_map_update.setToolTip("Берёт свежий .map из папки сервера и рисует карту сама")
         else:
-            self.a_map_update.setText("🗺 Обновить карту (файл .map или PNG)…")
+            icons.set_text(self.a_map_update, "🗺 Обновить карту (файл .map или PNG)…")
             self.a_map_update.setToolTip("Папка сервера не указана: можно выбрать .map или готовый PNG с этого компьютера. "
                                          "Укажите папку в «Настройках» — карта будет грузиться сама")
 

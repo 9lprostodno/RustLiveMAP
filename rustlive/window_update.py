@@ -3,6 +3,7 @@
 import time
 from PySide6.QtCore import QTimer
 
+from . import icons
 from .updatecheck import effective_url, next_slot, server_start, slot_key, verdict
 from .workers import UpdateWorker
 
@@ -77,7 +78,7 @@ class UpdateMixin:
         else:
             rel = f"Игра обновлена: {_fmt(api['updated'])} (билд {api['build']})\nСервер запущен: {_fmt(self._upd_start)}"
             if v == "new":
-                chip.setText(f"<span style='color:{GREEN}'>⬆</span>")
+                chip.setText(icons.img("⬆"))
                 chip.setToolTip(f"Вышло обновление Rust — сервер запущен на старой версии\n{rel}\n{nxt}")
             else:
                 chip.setText(f"<span style='color:{GREEN}'>●</span>")
