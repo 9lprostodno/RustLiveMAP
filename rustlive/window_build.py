@@ -1,8 +1,8 @@
 """Rust Live Map: модуль window_build."""
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence
-from PySide6.QtWidgets import QAbstractItemView, QComboBox, QDockWidget, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QProgressBar, QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QTableWidget, QTextBrowser, QToolBar, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtWidgets import QAbstractItemView, QDockWidget, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QProgressBar, QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QTableWidget, QTextBrowser, QToolBar, QToolButton, QVBoxLayout, QWidget
 from collections import deque
 
 from .dialogs import (
@@ -12,6 +12,10 @@ from .mapview import (
     HeatLegend,
     HudChip,
 )
+from .uifit import AlertLabel, ElideCombo, ElideLabel, LayoutWatch, compact_text
+
+PANEL_MIN_W = 300       # панель статистики уже этого не сжимается; вкладки, которым не хватило места, листаются стрелками
+CHAT_MIN_W = 160
 
 
 class BuildMixin:
@@ -20,12 +24,26 @@ class BuildMixin:
     # ---------- UI ----------
     def _build_toolbar(self):
         tb = QToolBar("Главная")
+        tb.setObjectName("main_toolbar")             # без имени QMainWindow.saveState ругается и не сохраняет её
         tb.setMovable(False)
         self.toolbar = tb
         self.addToolBar(tb)
+        self._tb_items = []                          # (кнопка или действие, уровень сжатия) — см. adapt_toolbar
+        self._tb_full = {}                           # кнопка -> полный текст
+        self._tb_tips = {}                           # кнопка/действие -> подсказка без сжатия
+        self._tb_tip_set = {}                        # кнопка/действие -> подсказка, которую поставили мы сами
+        self._tb_level = 0
+        self._tb_busy = False
+        self._tb_timer = QTimer(self)
+        self._tb_timer.setSingleShot(True)
+        self._tb_timer.timeout.connect(self.adapt_toolbar)
+        self._tb_sig = None                          # (ширина окна, ширина панели) после последнего подбора
+        self._tb_ext_icon = None
+        LayoutWatch(tb, self._tb_layout_changed)     # часы, даты, «Перезапуск через N с» меняют ширину панели
 
-        tb.addWidget(QLabel(" Сервер: "))
-        self.profile_cb = QComboBox()
+        self._tb_server_lbl = tb.addWidget(QLabel(" Сервер: "))
+        self.profile_cb = ElideCombo()
+        self.profile_cb.setMinimumContentsLength(12)     # длинное имя сервера не раздувает панель; список — во всю ширину
         self.profile_cb.setMinimumWidth(150)
         self.profile_cb.setToolTip("Профиль сервера: у каждого своя статистика, карта и настройки RCON")
         tb.addWidget(self.profile_cb)
@@ -56,6 +74,8 @@ class BuildMixin:
         a_set.setToolTip("Адрес сервера, RCON-пароль, папка сервера (Ctrl+,)")
         a_set.triggered.connect(lambda *_: self.open_settings())
         tb.addAction(a_set)
+        for a in (self.a_conn, self.a_srv, a_set):
+            self._tb_register(a, self.TB_ALL)
 
         self._panels_anchor = tb.addSeparator()      # сюда встаёт «Панели» (создаётся позже, когда готовы панели)
 
@@ -71,11 +91,13 @@ class BuildMixin:
         mm.addAction("📁 Открыть папку архива карт", self.open_maps_dir)
         mbtn.setMenu(mm)
         tb.addWidget(mbtn)
+        self._tb_register(mbtn, self.TB_SECONDARY)
 
         a_charts = QAction("📈 Графики", self)
         a_charts.setToolTip("Онлайн, FPS, память, объекты и сеть сервера за период")
         a_charts.triggered.connect(lambda *_: self.open_charts())
         tb.addAction(a_charts)
+        self._tb_register(a_charts, self.TB_SECONDARY)
 
         tbtn = QToolButton()
         tbtn.setText("⏰ Задания")
@@ -86,11 +108,13 @@ class BuildMixin:
         tm.addAction("📋 Список заданий…", self.open_tasks)
         tbtn.setMenu(tm)
         tb.addWidget(tbtn)
+        self._tb_register(tbtn, self.TB_SECONDARY)
 
         a_con = QAction("⌨ Консоль", self)
         a_con.setToolTip("Окно консоли сервера: журнал, строка состояния и ввод команд")
         a_con.triggered.connect(lambda *_: self.open_console())
         tb.addAction(a_con)
+        self._tb_register(a_con, self.TB_SECONDARY)
 
         tb.addSeparator()
 
@@ -119,7 +143,6 @@ class BuildMixin:
         self.a_marks.setChecked(bool(self.cfg.get("show_marks", True)))
         for a in (self.a_players, self.a_names, self.a_hp, self.a_bases, self.a_grid):
             a.toggled.connect(self.on_toggle)
-        tb.addSeparator()
 
         # «Игроки»: клик — показать/скрыть, стрелка — подписи (имена, HP)
         pb = QToolButton()
@@ -131,6 +154,8 @@ class BuildMixin:
         pb.setMenu(pmn)
         tb.addWidget(pb)
         tb.addAction(self.a_bases)
+        self._tb_register(self.a_players, self.TB_LAYERS)
+        self._tb_register(self.a_bases, self.TB_LAYERS)
 
         # «События»: клик — включить/выключить, стрелка — какие виды показывать
         self.a_marks.toggled.connect(self.on_toggle)
@@ -149,6 +174,7 @@ class BuildMixin:
             self.cat_actions[cat] = ca
         mb.setMenu(mm2)
         tb.addWidget(mb)
+        self._tb_register(self.a_marks, self.TB_LAYERS)
 
         hbtn = QToolButton()
         hbtn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -169,6 +195,7 @@ class BuildMixin:
         hbtn.setMenu(hm)
         self.heat_btn = hbtn
         tb.addWidget(hbtn)
+        self._tb_register(hbtn, self.TB_LAYERS)
         self._heat_btn_text()
 
         # горячие клавиши
@@ -185,6 +212,117 @@ class BuildMixin:
         self.search.setFocus()
         self.search.selectAll()
 
+    # ---- узкое окно: подписи кнопок панели инструментов сжимаются до значков ----
+    # Выбирается самый подробный уровень, который помещается в ширину окна:
+    # 0 — всё полностью; 1 — слои карты (игроки, базы, события, Heatmap) значками; 2 — значками ещё «Панели»,
+    # «Карта», «Графики», «Задания», «Консоль»; 3 — значками все кнопки, без подписи «Сервер:».
+    # Полное название сжатой кнопки — в её подсказке. Если окно ещё уже — Qt прячет хвост панели за кнопку «»».
+    TB_LEVELS = 4
+    TB_LAYERS, TB_SECONDARY, TB_ALL = 1, 2, 3
+
+    def _tb_register(self, obj, level):
+        self._tb_items.append((obj, level))
+        self._tb_tips[obj] = obj.toolTip()
+        if isinstance(obj, QAction):
+            obj.changed.connect(lambda o=obj: self._tb_on_change(o))
+        else:
+            self._tb_full[obj] = obj.text()
+
+    def _tb_set_text(self, btn, text):
+        """Текст кнопки панели, которая умеет сжиматься (вместо btn.setText)."""
+        self._tb_full[btn] = text
+        self._tb_apply(self._tb_level)
+        self.schedule_toolbar_adapt()
+
+    def _tb_on_change(self, _obj):
+        """Текст действия поменялся (например «Подключиться» -> «Отключиться»): пересчитать сжатие."""
+        if not self._tb_busy:
+            self._tb_apply(self._tb_level)
+            self.schedule_toolbar_adapt()
+
+    def _tb_apply(self, level):
+        busy, self._tb_busy = self._tb_busy, True      # свои setIconText/setToolTip не должны запускать пересчёт
+        try:
+            for obj, lvl in self._tb_items:
+                compact = level >= lvl
+                if isinstance(obj, QAction):
+                    full = obj.text()
+                    want = compact_text(full) if compact else full
+                    if obj.iconText() != want:
+                        obj.setIconText(want if compact else "")   # пусто — Qt снова берёт подпись из text()
+                else:
+                    full = self._tb_full.get(obj, obj.text())
+                    want = compact_text(full) if compact else full
+                    if obj.text() != want:
+                        obj.setText(want)
+                cur = obj.toolTip()
+                if cur != self._tb_tip_set.get(obj, cur):   # подсказку поменяли снаружи (кнопка сервера: PID и т. п.)
+                    self._tb_tips[obj] = cur
+                name = full.partition(" ")[2] if compact_text(full) != full else full
+                base = self._tb_tips.get(obj) or ""
+                tip = (f"{name}\n{base}" if base else name) if compact and name not in base else base
+                if cur != tip:
+                    obj.setToolTip(tip)
+                self._tb_tip_set[obj] = tip
+            self._tb_server_lbl.setVisible(level < self.TB_ALL)
+            self.profile_cb.setMinimumWidth(150 if level < self.TB_ALL else 110)
+        finally:
+            self._tb_busy = busy
+
+    def schedule_toolbar_adapt(self):
+        if hasattr(self, "_tb_timer"):
+            self._tb_timer.start(0)
+
+    def _tb_layout_changed(self):
+        """Панель просит перестроиться: если её ширина поменялась не из-за adapt_toolbar (например, после
+        подключения появились часы), подобрать сжатие заново — иначе хвост панели уходит за «»»."""
+        if self._tb_busy or not self._tb_items:
+            return
+        if (self.width(), self.toolbar.sizeHint().width()) != self._tb_sig:
+            self.schedule_toolbar_adapt()
+
+    def _tb_fix_ext_button(self):
+        """Кнопка «»» со спрятанными кнопками в тёмной теме не видна (тёмный значок на тёмном фоне) — свой значок."""
+        ext = self.toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
+        if ext is None:
+            return
+        if self._tb_ext_icon is None:
+            pm = QPixmap(32, 32)
+            pm.setDevicePixelRatio(2.0)
+            pm.fill(QColor(0, 0, 0, 0))
+            p = QPainter(pm)
+            f = p.font()
+            f.setPixelSize(15)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor("#e6e6e6"))
+            p.drawText(0, 0, 16, 16, int(Qt.AlignmentFlag.AlignCenter), "»")
+            p.end()
+            self._tb_ext_icon = QIcon(pm)
+        if ext.icon().cacheKey() != self._tb_ext_icon.cacheKey():
+            ext.setIcon(self._tb_ext_icon)
+            ext.setToolTip("Остальные кнопки (окно слишком узкое)")
+
+    def adapt_toolbar(self):
+        """Подобрать уровень сжатия под текущую ширину окна (вызывается после изменения размера окна)."""
+        if self._tb_busy or not self._tb_items:
+            return
+        avail = self.width()
+        chosen = self.TB_LEVELS - 1
+        lay = self.toolbar.layout()
+        for lvl in range(self.TB_LEVELS):
+            self._tb_apply(lvl)
+            # виджет, который панель уже спрятала за «»», не сообщает ей о новом размере — пересчитать вручную
+            lay.invalidate()
+            if self.toolbar.sizeHint().width() <= avail:
+                chosen = lvl
+                break
+        self._tb_apply(chosen)
+        self._tb_level = chosen
+        lay.invalidate()
+        self._tb_sig = (self.width(), self.toolbar.sizeHint().width())
+        self._tb_fix_ext_button()
+
     def panel_min_width(self):
         """Минимальная ширина панели статистики: чтобы влезли все вкладки даже с самыми длинными счётчиками."""
         bar = self.tabs.tabBar()
@@ -195,7 +333,7 @@ class BuildMixin:
         w = bar.sizeHint().width()
         for i, t in enumerate(saved):
             self.tabs.setTabText(i, t)
-        return max(380, w + 28)                            # + рамка и поля док-панели
+        return max(380, w + 28)                            # + рамка и поля док-панели (удобная ширина, не минимум)
 
     def _build_dock(self):
         # --- игроки ---
@@ -301,8 +439,8 @@ class BuildMixin:
         self.server_view.anchorClicked.connect(self.on_anchor)
         self.tabs.addTab(self.server_view, "Сервер")
         self.tabs.currentChanged.connect(self.on_tab_changed)
-        self.tabs.setUsesScrollButtons(False)             # вкладки не прячутся за стрелками…
         self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
+        self.tabs.setUsesScrollButtons(True)               # узкая панель: вкладки листаются стрелками, а не раздвигают окно
 
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.tabs)
@@ -312,6 +450,7 @@ class BuildMixin:
         self.panel_dock = QDockWidget("Статистика", self)
         self.panel_dock.setObjectName("panel_dock")
         self.period_cb = PeriodCombo()
+        self.period_cb.setMinimumContentsLength(10)        # длинное название периода не раздвигает панель
         self.period_cb.setToolTip("Текущий вайп, вся статистика или выбранные даты (календарь).\n"
                                   "Для выбранных дат: стрелки ↑ / ↓ сдвигают период назад / вперёд\n"
                                   "(день, неделя или месяц целиком).\n"
@@ -342,7 +481,8 @@ class BuildMixin:
         wl.addLayout(top)
         wl.addWidget(split)
         self.panel_dock.setWidget(wrap)
-        self.panel_dock.setMinimumWidth(self.panel_min_width())    # …панель не уже всех вкладок
+        self._panel_pref_w = self.panel_min_width()       # ширина, при которой видны все вкладки (раскладка по умолчанию)
+        self.panel_dock.setMinimumWidth(min(self._panel_pref_w, PANEL_MIN_W))
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.panel_dock)
 
         # --- игровой чат: живая лента + поиск по архиву (txt-файлы по дням) ---
@@ -368,6 +508,7 @@ class BuildMixin:
         self.chat_dock.setObjectName("chat_dock")
         self.chat_dock.setWidget(chat_wrap)
         self.chat_dock.setMinimumHeight(110)
+        self.chat_dock.setMinimumWidth(CHAT_MIN_W)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.chat_dock)
         self._chat_hist = set()
         self._search_token = 0
@@ -392,10 +533,12 @@ class BuildMixin:
             pm.addAction(act)
         pbtn.setMenu(pm)
         self.toolbar.insertWidget(self._panels_anchor, pbtn)
+        self._tb_register(pbtn, self.TB_SECONDARY)
         self.load_chat_history()
 
     def _build_dates_label(self):
-        # справа на панели: когда начался текущий вайп и с какого дня есть статистика
+        # справа на панели — время суток на сервере; даты (начало вайпа и статистики) — справа в строке статуса,
+        # чтобы панель инструментов помещалась с подписями (строку добавляет _build_statusbar)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.toolbar.addWidget(spacer)
@@ -404,35 +547,38 @@ class BuildMixin:
         self.time_label.setToolTip("Время суток на сервере (RCON env.time)")
         self.toolbar.addWidget(self.time_label)
         self.dates_label = QLabel("")
-        self.dates_label.setStyleSheet("color:#aaa; padding-right:8px")
-        self.toolbar.addWidget(self.dates_label)
+        self.dates_label.setStyleSheet("color:#999; padding: 0 6px")
         self._dates_sig = None
 
     def _build_statusbar(self):
         sb = self.statusBar()
-        self.rcon_label = QLabel("RCON: отключено")
+        self.rcon_label = ElideLabel("RCON: отключено")     # длинный текст не делает окно шире экрана
         # онлайн и состояние сервера — плашками в правом верхнем углу карты, легенда Heatmap — в левом нижнем
         vp = self.view.viewport()
         self.hud = QWidget(vp)
-        hl = QHBoxLayout(self.hud)
+        hl = QHBoxLayout(self.hud)          # в узкой карте плашки встают столбиком (reposition_hud)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(6)
         self.count_label = HudChip("Online: 0")
         self.info_label = HudChip("")
         self.info_label.hide()
-        hl.addWidget(self.count_label)
-        hl.addWidget(self.info_label)
         self.upd_label = HudChip("")      # значок обновления Rust: ⬆ есть обновление, ● актуально / API не ответило
         self.upd_label.hide()
-        hl.addWidget(self.upd_label)
+        for chip in (self.count_label, self.info_label, self.upd_label):
+            hl.addWidget(chip, 0, Qt.AlignmentFlag.AlignRight)
         self.hud.show()
         self.view.resized.connect(self.reposition_hud)
         self.bases_label = QLabel("Базы (TC): —")
         self.logs_label = QLabel("Статистика: —")
-        self.map_label = QLabel("Карта не загружена")
+        # состояние карты: видно только с предупреждением или ошибкой (в автоматическом режиме ошибки загрузки
+        # карты пишутся только сюда); «Карта: имя файла» и ход загрузки не показываются
+        self.map_label = AlertLabel("Карта не загружена")
+        self.map_label.setStyleSheet("color:#e0b050")
         self.coord_label = QLabel("")
+        self.coord_label.setStyleSheet("color:#999")
+        self.coord_label.setToolTip("Координаты и квадрат под курсором")
         # постоянная ширина: иначе каждое движение мыши по карте перестраивает всю строку статуса
-        self.coord_label.setMinimumWidth(self.coord_label.fontMetrics().horizontalAdvance("X -00000  Z -00000  [AA00]") + 8)
+        self.coord_label.setFixedWidth(self.coord_label.fontMetrics().horizontalAdvance("X -00000  Z -00000  [AA00]") + 8)
         self._hp_note = ""
         self._srv_info = None
         self._mem_base = None
@@ -440,9 +586,11 @@ class BuildMixin:
         self.busy.setRange(0, 0)
         self.busy.setMaximumWidth(120)
         self.busy.hide()
-        sb.addWidget(self.rcon_label, 1)
-        # bases_label, logs_label, map_label и coord_label в строке статуса не показываем (создаются,
-        # чтобы остальной код мог обновлять их текст, но в окно не добавляются)
+        sb.addWidget(self.rcon_label, 3)
+        sb.addWidget(self.map_label, 2)
+        # bases_label, logs_label и coord_label в строке статуса не показываем (создаются, чтобы остальной код
+        # мог обновлять их текст, но в окно не добавляются)
         self.heat_label = HeatLegend(vp)
         sb.addPermanentWidget(self.busy)
+        sb.addPermanentWidget(self.dates_label)
         self.reposition_hud()

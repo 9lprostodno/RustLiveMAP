@@ -7,6 +7,10 @@ from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QMenu, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from .config import save_config
+from .uifit import FRAME_H, avail_rect, keep_on_screen
+
+MAP_MIN_W, MAP_MIN_H = 300, 220      # карта не сжимается в полоску: в узком окне сначала уступают панели
+DEFAULT_W, DEFAULT_H = 1900, 1000    # окно при первом запуске на мониторе больше Full HD (2560×1440 и т. п.)
 
 
 class MapFloatWindow(QWidget):
@@ -38,7 +42,17 @@ class ScreenMixin:
 
     # ---- раскладка панелей ----
     def restore_layout(self):
-        """Прошлая раскладка из конфига; если её нет или она не читается — раскладка по умолчанию."""
+        """Размер и положение окна, раскладка панелей — из конфига (как было при выходе). Если их нет или они
+        не читаются — окно по размеру экрана и раскладка по умолчанию."""
+        ok_geo = False
+        geo = self.cfg.get("win_geometry")
+        if geo:
+            try:
+                ok_geo = bool(self.restoreGeometry(base64.b64decode(geo)))   # Qt сам возвращает окно на экран
+            except Exception:
+                ok_geo = False
+        if not ok_geo:
+            self.default_geometry()
         ok = False
         st = self.cfg.get("dock_state")
         if st:
@@ -49,13 +63,31 @@ class ScreenMixin:
         if not ok:
             self.default_layout()
 
+    def default_geometry(self):
+        """Первый запуск: окно под экран. До Full HD включительно (и ноутбуки с масштабом Windows 125–150 %) —
+        сразу развёрнуто: в окне меньше экрана панель инструментов уже не влезает с подписями. На большом
+        мониторе — окно 1900×1000 по центру."""
+        a = avail_rect(self)
+        if a.width() < DEFAULT_W + 300 or a.height() < DEFAULT_H + FRAME_H + 60:
+            self.resize(int(a.width() * 0.9), int(a.height() * 0.9) - FRAME_H)
+            self.move(a.center() - QPoint(self.width() // 2, (self.height() + FRAME_H) // 2))
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+        else:
+            self.resize(DEFAULT_W, DEFAULT_H)
+            self.move(a.center() - QPoint(DEFAULT_W // 2, (DEFAULT_H + FRAME_H) // 2))
+
     def default_layout(self):
         self.chat_dock.show()
         self.panel_dock.show()
         QTimer.singleShot(0, self._default_sizes)
 
     def _default_sizes(self):
-        self.resizeDocks([self.chat_dock, self.panel_dock], [270, 400], Qt.Orientation.Horizontal)
+        """Ширина панелей — от ширины окна: на большом мониторе как раньше (чат 270, статистика — все вкладки
+        целиком), в узком окне панели уже, и карте остаётся место."""
+        w = max(800, self.width())
+        chat = max(180, min(270, int(w * 0.19)))
+        panel = max(self.panel_dock.minimumWidth(), min(getattr(self, "_panel_pref_w", 400), int(w * 0.32)))
+        self.resizeDocks([self.chat_dock, self.panel_dock], [chat, panel], Qt.Orientation.Horizontal)
 
     def reset_layout(self):
         self.cfg.pop("dock_state", None)
@@ -67,10 +99,26 @@ class ScreenMixin:
 
     def save_layout(self):
         try:
+            self.cfg["win_geometry"] = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
             self.cfg["dock_state"] = base64.b64encode(bytes(self.saveState())).decode("ascii")
             save_config(self.cfg)
         except Exception:
             pass
+
+    def ensure_on_screen(self):
+        """Окно, отдельные панели и окно карты — на видимых экранах. Нужно после отключения монитора или смены
+        разрешения: панель, сохранённая на втором мониторе, иначе открылась бы за краем экрана."""
+        if self.isVisible():
+            keep_on_screen(self)
+        for d in (self.chat_dock, self.panel_dock):
+            if d.isFloating() and d.isVisible():
+                keep_on_screen(d)
+        w = getattr(self, "map_win", None)
+        if w is not None and w.isVisible():
+            keep_on_screen(w)
+
+    def _screens_changed(self, *_):
+        QTimer.singleShot(400, self.ensure_on_screen)       # Windows сам переносит окна — проверяем после него
 
     # ---- карта на весь экран / на другой монитор ----
     def setup_map_screen(self):
@@ -82,6 +130,7 @@ class ScreenMixin:
         self.map_lay = QVBoxLayout(self.map_box)
         self.map_lay.setContentsMargins(0, 0, 0, 0)
         self.map_lay.addWidget(self.view)
+        self.map_box.setMinimumSize(MAP_MIN_W, MAP_MIN_H)
         self.setCentralWidget(self.map_box)
         self.map_ph = QLabel("Карта открыта в отдельном окне.\nВернуть: Esc в том окне или кнопка ⛶ на карте.")
         self.map_ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -107,6 +156,10 @@ class ScreenMixin:
         self.fs_btn.show()
         self.view.resized.connect(self._place_fs_btn)
         self._place_fs_btn()
+        app = QGuiApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(self._screens_changed)
+            app.screenRemoved.connect(self._screens_changed)
 
     def _place_fs_btn(self):
         vp = self.view.viewport()
@@ -146,16 +199,18 @@ class ScreenMixin:
             self.map_win = MapFloatWindow(self.view)
             self.map_win.closed.connect(self.return_map)
         w = self.map_win
+        if w.isFullScreen():
+            # сначала выйти из полноэкранного режима: иначе Windows при showNormal вернёт окно на прежний монитор
+            w.showNormal()
         if screen is not None:
             try:
                 w.setScreen(screen)
             except Exception:
                 pass
-            g = screen.geometry()
-            w.resize(min(1280, g.width() - 120), min(860, g.height() - 120))
-            w.move(g.topLeft() + QPoint(60, 60))
-        if w.isFullScreen():
-            w.showNormal()
+            g = screen.availableGeometry()                  # без панели задач
+            w.resize(max(320, min(1280, g.width() - 120)), max(240, min(860, g.height() - 120 - FRAME_H)))
+            w.move(g.topLeft() + QPoint(min(60, max(0, g.width() - w.width()) // 2),
+                                        min(60, max(0, g.height() - w.height() - FRAME_H) // 2)))
         w.show()
         if full:
             w.showFullScreen()

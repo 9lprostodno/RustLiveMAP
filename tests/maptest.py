@@ -24,10 +24,11 @@ class P:                                   # минимальный QPixmap
 
 
 class Painter:
-    def __init__(self, s): self.s = s
+    """worldTransform — масштаб карты в логических пикселях, deviceTransform — с учётом масштаба экрана (dpr)."""
+    def __init__(self, s, dpr=1.0): self.s, self.dpr = s, dpr
     def __getattr__(self, n):
-        if n == "worldTransform":
-            s = self.s
+        if n in ("worldTransform", "deviceTransform"):
+            s = self.s * (self.dpr if n == "deviceTransform" else 1.0)
             class T:
                 def m11(self): return s
             return lambda: T()
@@ -63,6 +64,16 @@ v._end_fast(); assert not v._fast
 v.fit()
 v.set_heat(None, 4500); assert v._heat_pix is None
 v.clear_map(); v.drawBackground(Painter(1), None)
+# экран 200 %: уровень детализации — по физическим пикселям (иначе карта вдвое мельче нужного и размыта)
+v2 = mv.MapView(); v2._set_pixmap(P())
+v2.drawBackground(Painter(0.24, 2.0), None)
+assert [p.w for p in v2.pix_item._levels] == [4500, 2250], [p.w for p in v2.pix_item._levels]
+v2.drawBackground(Painter(0.24, 1.0), None)
+assert [p.w for p in v2.pix_item._levels] == [4500, 2250, 1125], "100 %: уровень /4"
+# вписанная карта вписывается заново при изменении размера окна; зум и перетаскивание это отключают
+v2.fit(); assert v2._fitted
+v2.center_on_world(0, 0); assert not v2._fitted
+v2.fit(); assert v2._fitted
 lv = mv.MapPixmapItem.level_for
 assert [lv(x) for x in (4.0, 1.0, 0.6, 0.5, 0.3, 0.25, 0.2, 0.05)] == [0, 0, 0, 1, 1, 2, 2, 4]
 # замер кадров при движении карты -> строки для stalls.log

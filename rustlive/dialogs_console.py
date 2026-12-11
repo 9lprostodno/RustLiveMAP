@@ -5,15 +5,16 @@
 
 import time
 from collections import deque
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout,
+    QCheckBox, QDialog, QHBoxLayout, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout,
 )
 
 from . import localserver as LS
 from .dialogs import HistoryLineEdit
 from .logtail import LogTail, classify, latest_log
+from .uifit import ElideLabel, fit_window
 
 MAXLINES = 5000
 
@@ -53,7 +54,9 @@ class ServerConsoleDialog(QDialog):
         super().__init__(win)
         self.win = win
         self.setWindowTitle("Консоль сервера")
-        self.resize(980, 560)
+        # закрытое окно удаляется: иначе после Esc оно оставалось жить скрытым, и его таймер продолжал читать лог
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        fit_window(self, 980, 560)
         self.buf = deque(maxlen=MAXLINES)
         self.pending = []
         self.tail = LogTail()
@@ -73,9 +76,9 @@ class ServerConsoleDialog(QDialog):
         self.scroll.setChecked(True)
         b_clear = QPushButton("Очистить окно")
         b_clear.clicked.connect(self.clear)
-        self.src = QLabel("")
+        self.src = ElideLabel("", elide=Qt.TextElideMode.ElideMiddle)   # длинный путь к логу не раздвигает окно
         self.src.setStyleSheet("color:#9a9aa0")
-        self.status = QLabel("")
+        self.status = ElideLabel("")
         mono2 = QFont("Consolas", 9)
         self.status.setFont(mono2)
         self.status.setStyleSheet("color:#9be37f")
@@ -203,10 +206,18 @@ class ServerConsoleDialog(QDialog):
         if err:
             self.add([(time.time(), "Error", err)])
 
-    def closeEvent(self, e):
+    def _detach(self):
         self.timer.stop()
         try:
             self.win._console_sinks.remove(self.on_rcon_lines)
         except ValueError:
             pass
+
+    def done(self, r):
+        # Esc закрывает QDialog через reject() -> done() без closeEvent: отключаемся и здесь
+        self._detach()
+        super().done(r)
+
+    def closeEvent(self, e):
+        self._detach()
         super().closeEvent(e)

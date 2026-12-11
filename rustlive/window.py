@@ -68,7 +68,6 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Rust Live Map")
-        self.resize(1400, 860)
 
         self.cfg = load_config()
         self.players = []
@@ -148,6 +147,19 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
         self.stats_timer.timeout.connect(self.on_stats_tick)
         self.stats_timer.start(5000)
         QTimer.singleShot(2500, self.check_long_wipes)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.schedule_toolbar_adapt()        # узкое окно — подписи кнопок сжимаются до значков
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not getattr(self, "_shown_once", False):
+            self._shown_once = True
+            QTimer.singleShot(0, self.adapt_toolbar)
+            QTimer.singleShot(0, self.ensure_on_screen)     # панели, сохранённые на отключённом мониторе
+        else:
+            self.schedule_toolbar_adapt()
 
     def attach_store(self):
         """Колбэки базы статистики (вызываются из фоновых потоков) -> сигналы в UI-поток."""

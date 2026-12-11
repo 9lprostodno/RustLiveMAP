@@ -5,6 +5,7 @@ from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from .uifit import fit_window
 from .samples import PERIODS, axis_label, bucketize, fmt_gb, fmt_int, fmt_rate, hover_time, time_ticks, value_axis
 
 LINE = QColor("#2f9bff")
@@ -172,7 +173,7 @@ class ServerChartsDialog(QDialog):
         super().__init__(None)
         self.win = win
         self.setWindowTitle("Графики")
-        self.resize(1060, 560)
+        fit_window(self, 1060, 560)
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.period = win.cfg.get("charts_period") if win.cfg.get("charts_period") in PERIODS else "6h"

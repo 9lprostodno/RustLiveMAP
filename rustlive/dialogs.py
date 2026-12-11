@@ -3,8 +3,9 @@
 import datetime
 import os
 from pathlib import Path
+import threading
 import time
-from PySide6.QtCore import QDate, QTimer, Qt, Signal
+from PySide6.QtCore import QDate, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QAbstractItemView, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QFileDialog, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
@@ -21,6 +22,39 @@ from .mapsource import (
 from .events import (
     first_thursday,
 )
+from .uifit import FRAME_H, ElideCombo, FitScrollArea, avail_rect, fit_window, keep_on_screen
+
+
+_BG_JOBS = set()          # фоновые проверки, которые ещё идут: ссылка держит задачу, даже если окно уже закрыли
+
+
+class _BgJob(QObject):
+    """Долгая операция (подключение к FTP/SFTP) в фоновом потоке, результат — сигналами в поток окна.
+    Поток — daemon: если выйти из программы, пока проверка ждёт таймаута, он просто останавливается
+    (QThread в такой ситуации ронял бы программу при выходе)."""
+    ok = Signal(object)
+    err = Signal(str)
+    finished = Signal()
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def start(self):
+        _BG_JOBS.add(self)
+        self.finished.connect(self._release)
+        threading.Thread(target=self._run, name="settings-test", daemon=True).start()
+
+    def _run(self):
+        try:
+            self.ok.emit(self.fn())
+        except Exception as e:
+            self.err.emit(str(e) or e.__class__.__name__)
+        finally:
+            self.finished.emit()
+
+    def _release(self):
+        _BG_JOBS.discard(self)
 
 
 class HistoryLineEdit(QLineEdit):
@@ -53,7 +87,7 @@ class HistoryLineEdit(QLineEdit):
         super().keyPressEvent(e)
 
 
-class PeriodCombo(QComboBox):
+class PeriodCombo(ElideCombo):
     """Список периодов: при выбранных датах стрелки ↑/↓ сдвигают период назад/вперёд."""
     step_requested = Signal(int)
 
@@ -173,7 +207,7 @@ class WipesDialog(QDialog):
         super().__init__(parent)
         self.store = store
         self.setWindowTitle("Границы вайпов")
-        self.resize(720, 420)
+        fit_window(self, 720, 420)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Начало", "Конец", "Дней", "Сид", "Событий"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -448,6 +482,7 @@ class SettingsDialog(QDialog):
         self.ftp_tls.setChecked(bool(cfg.get("ftp_tls")))
         self.ftp_test = QPushButton("Проверить")
         self.ftp_test.clicked.connect(self._test_source)
+        self._test_job = None
         self.ftp_info = QLabel("")
         self.ftp_info.setWordWrap(True)
         self._hostkey = str(cfg.get("ssh_hostkey") or "")
@@ -572,12 +607,37 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
+        # содержимое листается, если окно выше экрана (ноутбук, масштаб Windows 125–150 %): кнопки ОК / Отмена
+        # всегда видны. На большом мониторе окно такое же, как раньше, без полосы прокрутки.
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(box_conn)
+        bl.addWidget(self.box_ls)
+        bl.addWidget(self.box_src)
+        bl.addWidget(box_app)
+        bl.addStretch(1)
+        self._scroll = FitScrollArea(body)
         lay = QVBoxLayout(self)
-        lay.addWidget(box_conn)
-        lay.addWidget(self.box_ls)
-        lay.addWidget(self.box_src)
-        lay.addWidget(box_app)
+        lay.addWidget(self._scroll, 1)
         lay.addWidget(buttons)
+        self._refit()
+
+    def _refit(self):
+        """Вместо adjustSize: размер по содержимому (блоки появляются и прячутся), но не больше экрана."""
+        sc = getattr(self, "_scroll", None)
+        if sc is None:                         # окно ещё собирается
+            return
+        sc.updateGeometry()
+        hint = self.sizeHint().expandedTo(self.minimumSizeHint())
+        a = avail_rect(self)
+        self.resize(min(hint.width(), a.width()), min(hint.height(), a.height() - FRAME_H))
+        if self.isVisible():
+            keep_on_screen(self)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        keep_on_screen(self)
 
     def _proto_key(self):
         return self.proto.currentData() or "local"
@@ -618,7 +678,7 @@ class SettingsDialog(QDialog):
             self.ls_body.setVisible(on)
             if self.mode != "install":
                 self.box_src.setVisible(not on)
-            self.adjustSize()
+            self._refit()
         if on and self._ls_port() is None:
             self._ls_params["rcon.port"] = str(self.port.value())
         p = self._ls_port()
@@ -689,7 +749,7 @@ class SettingsDialog(QDialog):
             self.sc_info.setStyleSheet("color:#f0c040")
         self.sc_info.setVisible(bool(t) or sc is not None)
         self.sc_row.setVisible(sc is None)
-        self.adjustSize()
+        self._refit()
 
     def _edit_ls_params(self):
         from .dialogs_localserver import LocalServerParamsDialog
@@ -703,7 +763,7 @@ class SettingsDialog(QDialog):
             w.setVisible(bool(on))
         if on:
             self._proto_changed()
-        self.adjustSize()
+        self._refit()
 
     def _proto_changed(self, *_):
         p = self._proto_key()
@@ -717,6 +777,7 @@ class SettingsDialog(QDialog):
         self.ftp_user.setPlaceholderText("логин (пусто — текущая учётная запись Windows)" if p == "smb" else "логин")
         if self.ftp_port.value() in (21, 22):             # стандартный порт подставляем сами
             self.ftp_port.setValue(22 if p == "sftp" else 21)
+        self._refit()                                     # строки FTP/SFTP появились или пропали
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Папка сервера", self.srv_dir.text())
@@ -742,19 +803,40 @@ class SettingsDialog(QDialog):
                 "ssh_key": self.ssh_key.text().strip(), "ssh_hostkey": self._hostkey}
 
     def _test_source(self):
-        """Быстрая проверка: подключаемся и ищем .map (без скачивания)."""
+        """Быстрая проверка: подключаемся и ищем .map (без скачивания). Идёт в фоне: недоступный FTP/SFTP
+        отвечает только по таймауту (до 20 с), и всё это время окно настроек раньше не отвечало."""
+        if self._test_job is not None:
+            return
         c = self._source_cfg()
         c["srv_proto"] = self._proto_key()
-        try:
+
+        def work():
             with make_backend(c) as fs:
-                ents = map_entries(fs, c["srv_dir"])
-                if fs.host_fp and not self._hostkey:
-                    self._hostkey = fs.host_fp
-            e = pick_map(ents)
-            self.ftp_info.setText(f"✓ Найдено карт: {len(ents)}. Свежая: {e[0]}" if e
-                                  else "✓ Подключение есть, файлов .map не найдено")
-        except Exception as ex:
-            self.ftp_info.setText(f"✗ {ex}")
+                return map_entries(fs, c["srv_dir"]), fs.host_fp, (c["ftp_host"], c["ftp_port"])
+
+        job = _BgJob(work)                     # без родителя: окно могут закрыть раньше, чем кончится проверка
+        job.ok.connect(self._test_done)
+        job.err.connect(self._test_failed)
+        job.finished.connect(self._test_finished)
+        self._test_job = job
+        self.ftp_test.setEnabled(False)
+        self.ftp_info.setText("Проверяю подключение…")
+        job.start()
+
+    def _test_done(self, res):
+        ents, fp, conn = res
+        if fp and not self._hostkey and conn == (self.ftp_host.text().strip(), self.ftp_port.value()):
+            self._hostkey = fp
+        e = pick_map(ents)
+        self.ftp_info.setText(f"✓ Найдено карт: {len(ents)}. Свежая: {e[0]}" if e
+                              else "✓ Подключение есть, файлов .map не найдено")
+
+    def _test_failed(self, err):
+        self.ftp_info.setText(f"✗ {err}")
+
+    def _test_finished(self):
+        self._test_job = None
+        self.ftp_test.setEnabled(True)
 
     def apply(self, cfg):
         cfg["rcon_host"] = self.host.text().strip()
