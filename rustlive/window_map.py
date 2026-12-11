@@ -7,6 +7,7 @@ from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMenu, QMessageBox
 from pathlib import Path
 
+from . import icons
 from .config import (
     BASE_DIR,
     map_output,
@@ -339,7 +340,7 @@ class MapMixin:
                 self.map_label.setText(f"📁 Архив: вайп {start} · сид {w['seed'] or 'неизвестен'}")
             else:
                 self.view.load_blank("Карта этого вайпа не сохранена\n\n"
-                                     "«🗂 Границы вайпов…» → «Загрузить карту…»")
+                                     "«Границы вайпов…» → «Загрузить карту…»")
                 self.map_label.setText(f"📁 Архив: вайп {start} · сид {w['seed'] or 'неизвестен'} · карты нет")
         self._html_cache.clear()
         self.refresh_monuments()
@@ -462,7 +463,7 @@ class MapMixin:
             box.setText(f"Один вайп идёт с {f(start)} по {f(end)} — {int((end - start) / 86400)} дн.\n\n"
                         "Вайп не длится дольше месяца (он заканчивается в первый четверг), значит, часть смен "
                         "карты программа не увидела.\nРасставить границы по первым четвергам?")
-            yes = box.addButton("📅 Предложить границы", QMessageBox.ButtonRole.AcceptRole)
+            yes = icons.apply(box.addButton("📅 Предложить границы", QMessageBox.ButtonRole.AcceptRole))
             box.addButton("Позже", QMessageBox.ButtonRole.RejectRole)
             never = box.addButton("Не спрашивать", QMessageBox.ButtonRole.DestructiveRole)
             box.exec()

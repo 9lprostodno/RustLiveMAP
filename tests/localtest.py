@@ -133,6 +133,7 @@ class Act:
     def setEnabled(s, v): s.en = v
     def setVisible(s, v): s.vis = v
     def setToolTip(s, t): s.tip = t
+    def setIcon(s, i): s.icon = i
 class Chat:
     def __init__(s): s.sent = []
     def isRunning(s): return True

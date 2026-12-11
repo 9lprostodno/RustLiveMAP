@@ -6,6 +6,7 @@ import time
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 
+from . import icons
 from .config import (
     ARCHIVE_DIR,
     load_profile,
@@ -193,12 +194,14 @@ class ProfilesMixin:
         cb.addItem("Текущий вайп", "current")
         for w in past:
             start = self.log_store.wipe_start_label(w)
-            mark = " 📁" if archive_map_path(w, self.cfg["world_size"]) else ""
-            cb.addItem(f"Вайп {start}{mark}", f"wipe:{w['id']}")
+            if archive_map_path(w, self.cfg["world_size"]):          # значок папки — карта вайпа есть в архиве
+                cb.addItem(icons.icon("📁"), f"Вайп {start}", f"wipe:{w['id']}")
+            else:
+                cb.addItem(f"Вайп {start}", f"wipe:{w['id']}")
         cb.addItem("За всё время", "all")
         if is_range_period(per):
-            cb.addItem("📅 " + self.log_store.period_label(), "range")
-        cb.addItem("📅 Выбрать даты…", "pick")
+            cb.addItem(icons.icon("📅"), self.log_store.period_label(), "range")
+        cb.addItem(icons.icon("📅"), "Выбрать даты…", "pick")
         if per is None:
             key = "all"
         elif is_range_period(per):

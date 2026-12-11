@@ -12,6 +12,7 @@ from .mapview import (
     HeatLegend,
     HudChip,
 )
+from . import icons
 from .uifit import AlertLabel, ElideCombo, ElideLabel, LayoutWatch, compact_text
 
 PANEL_MIN_W = 300       # панель статистики уже этого не сжимается; вкладки, которым не хватило места, листаются стрелками
@@ -26,12 +27,17 @@ class BuildMixin:
         tb = QToolBar("Главная")
         tb.setObjectName("main_toolbar")             # без имени QMainWindow.saveState ругается и не сохраняет её
         tb.setMovable(False)
+        # цветные значки вместо эмодзи: высотой со строку текста — кнопки не выше прежних, при 125–200 % в Windows
+        # значок растёт вместе с текстом (логические пиксели Qt), растр — под плотность экрана (icons.py)
+        tb.setIconSize(icons.text_size(tb.font()))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toolbar = tb
         self.addToolBar(tb)
         self._tb_items = []                          # (кнопка или действие, уровень сжатия) — см. adapt_toolbar
         self._tb_full = {}                           # кнопка -> полный текст
         self._tb_tips = {}                           # кнопка/действие -> подсказка без сжатия
         self._tb_tip_set = {}                        # кнопка/действие -> подсказка, которую поставили мы сами
+        self._tb_btns = {}                           # действие -> своя кнопка (у «Игроки» и «События» — со стрелкой)
         self._tb_level = 0
         self._tb_busy = False
         self._tb_timer = QTimer(self)
@@ -54,23 +60,24 @@ class BuildMixin:
         pm.addAction("➕ Добавить сервер…", self.add_profile)
         pm.addAction("✏ Переименовать…", self.rename_profile)
         pm.addAction("🗄 Удалить (в архив)…", self.delete_profile)
+        icons.apply_menu(pm)
         pbtn.setMenu(pm)
         tb.addWidget(pbtn)
         tb.addSeparator()
         self.fill_profiles()
         self.profile_cb.currentIndexChanged.connect(self.on_profile_selected)
 
-        self.a_conn = QAction("🔌 Подключиться", self)
+        self.a_conn = icons.apply(QAction("🔌 Подключиться", self))
         self.a_conn.setToolTip("Подключиться к серверу по RCON или отключиться (Ctrl+R)")
         self.a_conn.triggered.connect(self.toggle_rcon)
         tb.addAction(self.a_conn)
 
-        self.a_srv = QAction("▶ Запустить сервер", self)           # виден только у профиля «Сервер на этом ПК»
+        self.a_srv = icons.apply(QAction("▶ Запустить сервер", self))           # виден только у профиля «Сервер на этом ПК»
         self.a_srv.setToolTip("Запустить или остановить сервер на этом компьютере")
         self.a_srv.triggered.connect(lambda *_: self.toggle_local_server())
         tb.addAction(self.a_srv)
 
-        a_set = QAction("⚙ Настройки", self)
+        a_set = icons.apply(QAction("⚙ Настройки", self))
         a_set.setToolTip("Адрес сервера, RCON-пароль, папка сервера (Ctrl+,)")
         a_set.triggered.connect(lambda *_: self.open_settings())
         tb.addAction(a_set)
@@ -89,11 +96,12 @@ class BuildMixin:
         mm.addAction("🗂 Файлы сервера…", self.open_server_files)
         mm.addSeparator()
         mm.addAction("📁 Открыть папку архива карт", self.open_maps_dir)
+        icons.apply_menu(mm)
         mbtn.setMenu(mm)
         tb.addWidget(mbtn)
         self._tb_register(mbtn, self.TB_SECONDARY)
 
-        a_charts = QAction("📈 Графики", self)
+        a_charts = icons.apply(QAction("📈 Графики", self))
         a_charts.setToolTip("Онлайн, FPS, память, объекты и сеть сервера за период")
         a_charts.triggered.connect(lambda *_: self.open_charts())
         tb.addAction(a_charts)
@@ -106,11 +114,12 @@ class BuildMixin:
         tm = QMenu(tbtn)
         tm.addAction("➕ Новое задание…", self.new_task)
         tm.addAction("📋 Список заданий…", self.open_tasks)
+        icons.apply_menu(tm)
         tbtn.setMenu(tm)
         tb.addWidget(tbtn)
         self._tb_register(tbtn, self.TB_SECONDARY)
 
-        a_con = QAction("⌨ Консоль", self)
+        a_con = icons.apply(QAction("⌨ Консоль", self))
         a_con.setToolTip("Окно консоли сервера: журнал, строка состояния и ввод команд")
         a_con.triggered.connect(lambda *_: self.open_console())
         tb.addAction(a_con)
@@ -118,11 +127,11 @@ class BuildMixin:
 
         tb.addSeparator()
 
-        self.a_fit = QAction("⤢ По размеру", self)
+        self.a_fit = icons.apply(QAction("⤢ По размеру", self))
         self.a_fit.setToolTip("Показать карту целиком (Ctrl+0)")
         self.a_fit.triggered.connect(self.view.fit)      # в меню по правому клику на карте
 
-        self.a_players = QAction("👥 Игроки", self, checkable=True)
+        self.a_players = icons.apply(QAction("👥 Игроки", self, checkable=True))
         self.a_players.setChecked(bool(self.cfg.get("show_players", True)))
         self.a_players.setToolTip("Показывать игроков на карте. Выключено — позиции всё равно копятся для Heatmap\n"
                                   "(удобно для скриншотов Heatmap без маркеров).")
@@ -132,9 +141,9 @@ class BuildMixin:
         self.a_hp = QAction("HP", self, checkable=True)
         self.a_hp.setToolTip("Полоска здоровья у игрока")
         self.a_hp.setChecked(bool(self.cfg["show_hp"]))
-        self.a_bases = QAction("🏠 Базы", self, checkable=True)
+        self.a_bases = icons.apply(QAction("🏠 Базы", self, checkable=True))
         self.a_bases.setChecked(bool(self.cfg["show_bases"]))
-        self.a_grid = QAction("▦ Сетка", self, checkable=True)
+        self.a_grid = icons.apply(QAction("▦ Сетка", self, checkable=True))
         self.a_grid.setToolTip("Координатная сетка карты")
         self.a_grid.setChecked(bool(self.cfg.get("show_grid")))
         self.a_marks = QAction("✕ События", self, checkable=True)
@@ -154,7 +163,7 @@ class BuildMixin:
         pb.setMenu(pmn)
         tb.addWidget(pb)
         tb.addAction(self.a_bases)
-        self._tb_register(self.a_players, self.TB_LAYERS)
+        self._tb_register(self.a_players, self.TB_LAYERS, pb)
         self._tb_register(self.a_bases, self.TB_LAYERS)
 
         # «События»: клик — включить/выключить, стрелка — какие виды показывать
@@ -167,14 +176,14 @@ class BuildMixin:
         on = set(self.cfg.get("marks_cats") or [])
         for cat, text in (("pvp", "⚔ PvP (убийства игроков)"), ("self", "💀 Суицид и среда (голод, падение…)"),
                           ("pve", "🐺 NPC, животные, техника")):
-            ca = QAction(text, mm2, checkable=True)
+            ca = icons.apply(QAction(text, mm2, checkable=True))
             ca.setChecked(cat in on)
             ca.toggled.connect(self.on_marks_cats)
             mm2.addAction(ca)
             self.cat_actions[cat] = ca
         mb.setMenu(mm2)
         tb.addWidget(mb)
-        self._tb_register(self.a_marks, self.TB_LAYERS)
+        self._tb_register(self.a_marks, self.TB_LAYERS, mb)
 
         hbtn = QToolButton()
         hbtn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -186,7 +195,7 @@ class BuildMixin:
         self.heat_actions = {}
         for mode, text in (("off", "Выключено"), ("move", "🚶 Передвижение игроков"),
                            ("pvp", "⚔ PvP-зоны (убийства игрок→игрок)")):
-            a = QAction(text, hm, checkable=True)
+            a = icons.apply(QAction(text, hm, checkable=True))
             a.setChecked(self.cfg.get("heat_mode", "off") == mode)
             a.triggered.connect(lambda _c=False, m=mode: self.set_heat_mode(m))
             grp.addAction(a)
@@ -220,13 +229,23 @@ class BuildMixin:
     TB_LEVELS = 4
     TB_LAYERS, TB_SECONDARY, TB_ALL = 1, 2, 3
 
-    def _tb_register(self, obj, level):
+    def _tb_register(self, obj, level, btn=None):
         self._tb_items.append((obj, level))
+        if btn is not None:
+            self._tb_btns[obj] = btn
+        btn = btn if btn is not None else obj if isinstance(obj, QToolButton) else None
+        if btn is not None:                          # свои кнопки (addWidget) не следуют настройкам панели
+            btn.setIconSize(self.toolbar.iconSize())
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._tb_tips[obj] = obj.toolTip()
         if isinstance(obj, QAction):
             obj.changed.connect(lambda o=obj: self._tb_on_change(o))
         else:
             self._tb_full[obj] = obj.text()
+            key, rest = icons.split(obj.text())
+            if key:                                  # «🗺 Карта» -> значок + «Карта» (сжатие — в _tb_apply)
+                obj.setIcon(icons.icon(key))
+                obj.setText(rest)
 
     def _tb_set_text(self, btn, text):
         """Текст кнопки панели, которая умеет сжиматься (вместо btn.setText)."""
@@ -247,18 +266,29 @@ class BuildMixin:
                 compact = level >= lvl
                 if isinstance(obj, QAction):
                     full = obj.text()
-                    want = compact_text(full) if compact else full
+                    has_icon = not obj.icon().isNull()
+                    want = compact_text(full) if compact and not has_icon else full
                     if obj.iconText() != want:
-                        obj.setIconText(want if compact else "")   # пусто — Qt снова берёт подпись из text()
+                        obj.setIconText(want if compact and not has_icon else "")   # пусто — Qt берёт подпись из text()
                 else:
-                    full = self._tb_full.get(obj, obj.text())
-                    want = compact_text(full) if compact else full
+                    key, full = icons.split(self._tb_full.get(obj, obj.text()))
+                    has_icon = key is not None
+                    ic = icons.icon(key) if has_icon else QIcon()
+                    if obj.icon().cacheKey() != ic.cacheKey():
+                        obj.setIcon(ic)
+                    want = compact_text(full) if compact and not has_icon else full
                     if obj.text() != want:
                         obj.setText(want)
+                btn = self._tb_btns.get(obj) or (obj if isinstance(obj, QToolButton) else self.toolbar.widgetForAction(obj))
+                if btn is not None:                  # со значком сжатая кнопка — только значок, подпись — в подсказке
+                    style = (Qt.ToolButtonStyle.ToolButtonIconOnly if compact and has_icon
+                             else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                    if btn.toolButtonStyle() != style:
+                        btn.setToolButtonStyle(style)
                 cur = obj.toolTip()
                 if cur != self._tb_tip_set.get(obj, cur):   # подсказку поменяли снаружи (кнопка сервера: PID и т. п.)
                     self._tb_tips[obj] = cur
-                name = full.partition(" ")[2] if compact_text(full) != full else full
+                name = full if has_icon else full.partition(" ")[2] if compact_text(full) != full else full
                 base = self._tb_tips.get(obj) or ""
                 tip = (f"{name}\n{base}" if base else name) if compact and name not in base else base
                 if cur != tip:
@@ -450,6 +480,7 @@ class BuildMixin:
         self.panel_dock = QDockWidget("Статистика", self)
         self.panel_dock.setObjectName("panel_dock")
         self.period_cb = PeriodCombo()
+        self.period_cb.setIconSize(icons.text_size(self.period_cb.font()))   # 📅 и 📁 у пунктов — высотой со строку
         self.period_cb.setMinimumContentsLength(10)        # длинное название периода не раздвигает панель
         self.period_cb.setToolTip("Текущий вайп, вся статистика или выбранные даты (календарь).\n"
                                   "Для выбранных дат: стрелки ↑ / ↓ сдвигают период назад / вперёд\n"
@@ -459,7 +490,7 @@ class BuildMixin:
         self.period_cb.currentIndexChanged.connect(self.on_period_changed)
         self.period_cb.step_requested.connect(self.step_period)
         sbtn = QToolButton()
-        sbtn.setText("🗂 Данные")
+        icons.set_text(sbtn, "🗂 Данные")
         sbtn.setToolTip("Границы вайпов, резервные копии, очистка статистики")
         sbtn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         sm = QMenu(sbtn)
@@ -468,6 +499,7 @@ class BuildMixin:
         sm.addAction("💾 Резервная копия сейчас", self.backup_now)
         sm.addAction("🧹 Очистить текущий вайп…", lambda: self.clear_stats(False))
         sm.addAction("🗑 Очистить всю статистику сервера…", lambda: self.clear_stats(True))
+        icons.apply_menu(sm)
         sbtn.setMenu(sm)
         top = QHBoxLayout()
         top.setContentsMargins(4, 4, 4, 0)
@@ -495,7 +527,8 @@ class BuildMixin:
         self.chat_stack.addWidget(self.chat_view)
         self.chat_stack.addWidget(self.search_view)
         self.chat_search = QLineEdit()
-        self.chat_search.setPlaceholderText("🔍 Поиск по всему архиву чата — слова через пробел, Enter")
+        self.chat_search.setPlaceholderText("Поиск по всему архиву чата — слова через пробел, Enter")
+        self.chat_search.addAction(icons.icon("🔍"), QLineEdit.ActionPosition.LeadingPosition)
         self.chat_search.setClearButtonEnabled(True)
         self.chat_search.returnPressed.connect(self.search_chat)
         self.chat_search.textChanged.connect(lambda t: None if t.strip() else self.chat_stack.setCurrentIndex(0))
@@ -529,7 +562,7 @@ class BuildMixin:
         pm = QMenu(pbtn)
         for dock, text in ((self.panel_dock, "📊 Статистика"), (self.chat_dock, "💬 Чат")):
             act = dock.toggleViewAction()
-            act.setText(text)
+            icons.set_text(act, text)
             pm.addAction(act)
         pbtn.setMenu(pm)
         self.toolbar.insertWidget(self._panels_anchor, pbtn)

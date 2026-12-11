@@ -5,8 +5,10 @@
 урезают размер до видимой части экрана и возвращают окно на экран, если монитор отключили."""
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QFontMetrics, QGuiApplication
+from PySide6.QtGui import QFontMetrics, QGuiApplication, QPainter
 from PySide6.QtWidgets import QComboBox, QLabel, QScrollArea, QSizePolicy
+
+from . import icons
 
 SCREEN_SHARE = 0.92        # окно по умолчанию занимает не больше этой доли видимой части экрана
 FRAME_H = 40               # заголовок и рамка окна Windows (их нет в размерах виджета)
@@ -126,11 +128,14 @@ class FitScrollArea(QScrollArea):
 
 class ElideLabel(QLabel):
     """Надпись, которая не растягивает окно: длинный текст обрезается многоточием, целиком — в подсказке.
-    Обычный QLabel без переноса требует ширину всего текста, и окно (или строка статуса) не может стать уже."""
+    Обычный QLabel без переноса требует ширину всего текста, и окно (или строка статуса) не может стать уже.
+    Эмодзи в начале текста («⏳ …») рисуется цветным значком слева, высотой со строку (icons.py)."""
 
     def __init__(self, text="", parent=None, elide=Qt.TextElideMode.ElideRight):
         QLabel.__init__(self, parent)
         self._full = ""
+        self._shown = ""                    # текст без значка
+        self._icon_key = None
         self._elide = elide
         self._own_tip = False
         self.setTextFormat(Qt.TextFormat.PlainText)
@@ -140,11 +145,28 @@ class ElideLabel(QLabel):
 
     def setText(self, text):
         self._full = str(text or "")
+        key, self._shown = self._split(self._full)
+        if key != self._icon_key:
+            self._icon_key = key
+            self.setContentsMargins(icons.text_px(self.font()) + 4 if key else 0, 0, 0, 0)
+            self.update()
         self._refresh()
         self.updateGeometry()
 
+    def _split(self, text):
+        """(значок, текст без него) — что рисовать."""
+        return icons.split(text)
+
     def text(self):
         return self._full
+
+    def paintEvent(self, e):
+        QLabel.paintEvent(self, e)
+        if self._icon_key:
+            s = icons.text_px(self.font())
+            p = QPainter(self)
+            icons.icon(self._icon_key).paint(p, 0, (self.height() - s) // 2, s, s)
+            p.end()
 
     def setToolTip(self, tip):
         self._own_tip = bool(tip)
@@ -153,7 +175,7 @@ class ElideLabel(QLabel):
     def sizeHint(self):
         fm = QFontMetrics(self.font())
         m = self.contentsMargins()
-        return QSize(fm.horizontalAdvance(self._full) + m.left() + m.right() + 4,
+        return QSize(fm.horizontalAdvance(self._shown) + m.left() + m.right() + 4,
                      max(fm.height(), QLabel.sizeHint(self).height()))
 
     def minimumSizeHint(self):
@@ -166,11 +188,11 @@ class ElideLabel(QLabel):
     def _refresh(self):
         fm = QFontMetrics(self.font())
         m = self.contentsMargins()
-        shown = fm.elidedText(self._full, self._elide, max(0, self.width() - m.left() - m.right() - 2))
+        shown = fm.elidedText(self._shown, self._elide, max(0, self.width() - m.left() - m.right() - 2))
         if shown != QLabel.text(self):
             QLabel.setText(self, shown)
         if not self._own_tip:               # своя подсказка у надписи важнее; иначе подсказка — полный текст
-            QLabel.setToolTip(self, self._full if shown != self._full else "")
+            QLabel.setToolTip(self, self._shown if shown != self._shown else "")
 
 
 class AlertLabel(ElideLabel):
@@ -182,6 +204,15 @@ class AlertLabel(ElideLabel):
         ElideLabel.setText(self, text)
         t = self.text()
         self.setVisible("⚠" in t or t.startswith(("Не удалось", "Ошибка")))
+
+    def _split(self, text):
+        """«Карта: x ⚠ ждём карту» -> значок ⚠ слева и «Карта: x — ждём карту»."""
+        if "⚠" not in text:
+            return ElideLabel._split(self, text)
+        t = text.replace(icons.VS16, "").strip()
+        if t.startswith("⚠"):
+            t = t[1:].strip()
+        return "⚠", t.replace(" ⚠ ", " — ").replace("⚠", "").strip()
 
 
 class LayoutWatch(QObject):
@@ -216,7 +247,8 @@ class ElideCombo(QComboBox):
 
 
 def compact_text(text):
-    """«🔌 Подключиться» -> «🔌»: в узком окне на кнопке остаётся только значок. Текст без значка не меняется."""
+    """«↻ Перезапуск…» -> «↻»: в узком окне на кнопке остаётся только символ в начале. Текст без него не меняется.
+    (Кнопки с цветным значком сжимаются иначе: остаётся значок, см. window_build._tb_apply.)"""
     t = str(text or "").strip()
     head, _, rest = t.partition(" ")
     if rest and head and not any(ch.isalnum() for ch in head):

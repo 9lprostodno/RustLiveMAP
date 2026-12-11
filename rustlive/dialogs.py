@@ -9,6 +9,7 @@ from PySide6.QtCore import QDate, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QAbstractItemView, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QFileDialog, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
+from . import icons
 from .updatecheck import DEFAULT_URL as DEFAULT_UPDATE_URL
 from .localserver import find_exe_dir, find_steamcmd
 from .fsbackend import (
@@ -220,12 +221,12 @@ class WipesDialog(QDialog):
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color:#999")
 
-        b2 = QPushButton("➕ Граница вручную…")
+        b2 = icons.apply(QPushButton("➕ Граница вручную…"))
         b2.clicked.connect(self.add_manual)
-        b5 = QPushButton("🗺 Загрузить карту…")
+        b5 = icons.apply(QPushButton("🗺 Загрузить карту…"))
         b5.setToolTip("Файл .map или PNG для выбранного вайпа (карта сохранится в архив карт)")
         b5.clicked.connect(self.assign_png)
-        b4 = QPushButton("🗑 Удалить вайп с данными")
+        b4 = icons.apply(QPushButton("🗑 Удалить вайп с данными"))
         b4.setToolTip("Удалить выбранный вайп и всю его статистику (перед этим делается копия базы)")
         b4.clicked.connect(self.delete_selected)
         close = QPushButton("Закрыть")
@@ -510,7 +511,8 @@ class SettingsDialog(QDialog):
         rl.addLayout(r2)
         rl.addWidget(self.key_row)
         rl.addWidget(self.ftp_tls)
-        self.ftp_warn = QLabel("⚠ Обычный FTP передаёт пароль и файлы открытым текстом. Лучше FTPS или SFTP.")
+        self.ftp_warn = QLabel(icons.rich("⚠ Обычный FTP передаёт пароль и файлы открытым текстом. Лучше FTPS или SFTP.",
+                                          escape=True))
         self.ftp_warn.setWordWrap(True)
         self.ftp_warn.setStyleSheet("color:#f0c040")
         rl.addWidget(self.ftp_warn)
