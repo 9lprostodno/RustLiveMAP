@@ -9,6 +9,7 @@ from .config import (
 from .dialogs import (
     SettingsDialog,
 )
+from .weather import weather_icon, weather_tooltip
 from .workers import (
     BasesWorker,
     ConsoleWorker,
@@ -27,11 +28,36 @@ def _move_if(w, x, y):
 class StatusMixin:
     """Подключение к серверу, плашки состояния, настройки."""
 
+    TIME_TIP = "Время суток на сервере (RCON env.time)"
+
     def on_server_time(self, hours):
-        h = int(hours) % 24
-        m = int((hours - int(hours)) * 60)
-        icon = "☀" if 6 <= hours < 19 else "🌙"
-        self.time_label.setText(f"{icon} {h:02d}:{m:02d}")
+        self._srv_hours = hours
+        self.render_time_label()
+
+    def on_weather(self, w):
+        """weather.report раз в 5 минут: значок погоды вместо ☀/🌙 у времени, подробности — в подсказке."""
+        self._weather = w
+        self._weather_at = time.time()
+        self.render_time_label()
+
+    def render_time_label(self):
+        hours = getattr(self, "_srv_hours", None)
+        w = getattr(self, "_weather", None)
+        if hours is None:
+            self.time_label.setText(weather_icon(w) if w else "")
+        else:
+            h = int(hours) % 24
+            m = int((hours - int(hours)) * 60)
+            self.time_label.setText(f"{weather_icon(w, hours)} {h:02d}:{m:02d}")
+        tip = weather_tooltip(w, getattr(self, "_weather_at", None))
+        self.time_label.setToolTip(f"{tip}\n\n{self.TIME_TIP}" if tip else self.TIME_TIP)
+
+    def clear_time_label(self):
+        self._srv_hours = None
+        self._weather = None
+        self._weather_at = None
+        self.time_label.setText("")
+        self.time_label.setToolTip(self.TIME_TIP)
 
     # ---------- RCON ----------
     def open_settings(self, ask_folder=False, mode=None):
@@ -88,6 +114,7 @@ class StatusMixin:
         self.rcon = RconWorker(self.cfg)
         self.rcon.players_updated.connect(self.on_players)
         self.rcon.time_updated.connect(self.on_server_time)
+        self.rcon.weather_updated.connect(self.on_weather)
         self.rcon.info_updated.connect(self.on_server_info)
         self.rcon.status_changed.connect(self.on_rcon_status)
         self.rcon.start()
@@ -231,7 +258,7 @@ class StatusMixin:
     def on_rcon_status(self, text, ok):
         self.rcon_label.setText(text)
         if not ok:
-            self.time_label.setText("")
+            self.clear_time_label()
             self.clear_server_info()
         self.rcon_label.setStyleSheet("color: #39d353;" if ok else "color: #f0a030;")
 

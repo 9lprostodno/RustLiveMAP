@@ -30,6 +30,7 @@ from .events import (
     LIVE_MARKERS_RE,
 )
 from .teams import parse_teaminfo
+from .weather import parse_weather_report
 from .updatecheck import fetch_public
 from .steamsetup import run_steps
 from .mapsource import (
@@ -178,10 +179,12 @@ class RconWorker(_RconThread):
     players_updated = Signal(list)
     time_updated = Signal(float)
     info_updated = Signal(dict)
+    weather_updated = Signal(dict)
     status_changed = Signal(str, bool)
 
     TIME_EVERY = 5.0
     INFO_EVERY = 12.0
+    WEATHER_EVERY = 300.0         # погода меняется медленно: раз в 5 минут
 
     def _fetch(self, ws):
         return parse_players(self._query(ws, self.cfg["players_command"]))
@@ -196,6 +199,7 @@ class RconWorker(_RconThread):
                 self.status_changed.emit(f"RCON: подключено ({cfg['rcon_host']}:{cfg['rcon_port']})", True)
                 last_time = 0.0
                 last_info = 0.0
+                last_weather = 0.0
                 while not self._stop:
                     self.players_updated.emit(self._fetch(ws))
                     if time.time() - last_info >= self.INFO_EVERY:
@@ -208,6 +212,11 @@ class RconWorker(_RconThread):
                         h = parse_env_time(self._query(ws, "env.time", timeout=3))
                         if h is not None:
                             self.time_updated.emit(h)
+                    if time.time() - last_weather >= self.WEATHER_EVERY:
+                        last_weather = time.time()
+                        w = parse_weather_report(self._query(ws, "weather.report", timeout=4))
+                        if w:
+                            self.weather_updated.emit(w)
                     self._sleep(float(cfg["update_interval"]))
             except Exception as e:
                 if not self._stop:
@@ -341,12 +350,17 @@ class ConsoleWorker(_RconThread):
         self.chat_on = bool(cfg.get("chat_enabled", True))
         self.live_on = bool(cfg.get("live_stats", True))
         self.outbox = deque(maxlen=50)   # команды, введённые в приложении
+        self.notes = deque(maxlen=50)    # записи о действиях модерации — в журнал консоли рядом с командами
         self.cmds = {}                 # Identifier -> команда, ждём ответ
         self.clog = DayLog(console_dir())
         self.chatlog = DayLog(chat_dir(), dedup=True)
 
     def send_command(self, cmd):
         self.outbox.append(cmd)
+
+    def note(self, text):
+        """Строка «[Mod] …» в журнал консоли (файл и окно «Консоль») перед командами действия."""
+        self.notes.append(text)
 
     @staticmethod
     def _split(ts, typ, msg):
@@ -418,6 +432,8 @@ class ConsoleWorker(_RconThread):
                 last_poll = 0.0
                 while not self._stop:
                     now = time.time()
+                    while self.notes:
+                        self._emit_console([(now, "Mod", self.notes.popleft())])
                     while self.outbox:          # команды из окна «Консоль»
                         cmd = self.outbox.popleft()
                         self._ident += 1

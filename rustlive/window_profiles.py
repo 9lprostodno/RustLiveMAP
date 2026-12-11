@@ -314,6 +314,7 @@ class ProfilesMixin:
         live = bool(self.chat_worker and self.chat_worker.isRunning() and self.cfg.get("live_stats", True))
         self.logs_label.setText(f"Статистика: {self.log_store.n_players()} игроков" + (" · live" if live else ""))
         self.check_map_seed()
+        self.check_mutes()             # временные муты чата: снять, когда вышел срок
         self.fill_periods()
         self.update_dates_label()
         self.log_store.heat_flush(every=HEAT_LIVE_FLUSH if self.heat_live() else HEAT_FLUSH)

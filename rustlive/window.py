@@ -56,12 +56,13 @@ from .window_tray import TrayMixin
 from .window_teams import (
     TeamsMixin,
 )
+from .window_moderation import ModerationMixin
 from .window_status import (
     StatusMixin,
 )
 
 
-class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
+class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
     wipe_changed = Signal(int, str, int)   # из потока консоли -> в UI
     db_ready = Signal(str)                 # фоновое чтение статистики готово ("summary" | "all") -> в UI
 
