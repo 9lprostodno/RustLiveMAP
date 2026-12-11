@@ -3,8 +3,8 @@
 import datetime
 import shutil
 import time
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 
 from .config import (
     ARCHIVE_DIR,
@@ -26,6 +26,7 @@ from .periods import (
     is_wipe_period,
     shift_range,
 )
+from .heat import HEAT_FLUSH, HEAT_LIVE_FLUSH
 from .stats import (
     open_stats_store,
 )
@@ -91,7 +92,7 @@ class ProfilesMixin:
         self.team_dialogs.clear()
         self._teams_sig = None
         self.log_store = open_stats_store(self.cfg)
-        self.log_store.wipe_cb = lambda wid, seed, world: self.wipe_changed.emit(int(wid), str(seed), int(world or 0))
+        self.attach_store()
         self.players, self.bases = [], []
         self.selected = self.selected_base = None
         self._html_cache.clear()
@@ -100,7 +101,7 @@ class ProfilesMixin:
         self._host_warned = False
         self.archive_wipe = None
         self._arch_seed = self._arch_prev = None
-        self._heat_sig = None
+        self._heat_sig = self._heat_want = self._heat_result = None
         self._all_marks_sig = None
         self.player_heat = None
         self.chat_view.clear()
@@ -231,9 +232,6 @@ class ProfilesMixin:
 
     def on_period_changed(self, i):
         data = self.period_cb.itemData(i)
-        if data == "wipes":
-            self.manage_wipes()        # период не меняется
-            return
         if data == "pick":
             self.pick_dates()          # при отмене останется прежний период
         elif data == "all":
@@ -270,11 +268,15 @@ class ProfilesMixin:
         self._period_changed()
 
     def backup_now(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            dst = self.log_store.backup("manual")
-            QMessageBox.information(self, "Резервная копия", f"Сохранено:\n{dst}")
+            dst = self.log_store.backup_snapshot("manual")     # своё соединение: приём консоли не стоит
         except Exception as e:
+            QApplication.restoreOverrideCursor()
             QMessageBox.warning(self, "Резервная копия", f"Не удалось: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "Резервная копия", f"Сохранено:\n{dst}")
 
     def clear_stats(self, whole):
         if whole:
@@ -314,7 +316,7 @@ class ProfilesMixin:
         self.check_map_seed()
         self.fill_periods()
         self.update_dates_label()
-        self.log_store.heat_flush()
+        self.log_store.heat_flush(every=HEAT_LIVE_FLUSH if self.heat_live() else HEAT_FLUSH)
         self.refresh_heat()
         self.update_event_marks()
         if self.tabs.currentWidget() is self.server_view and self._tick % 2 == 0:

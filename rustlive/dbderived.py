@@ -19,11 +19,33 @@ DERIVED_SQL = """
     DROP VIEW IF EXISTS v_sessions;
     CREATE VIEW v_sessions AS
         SELECT sid, wipe_id, join_ts, leave_ts, leave_ts - join_ts AS secs, reason FROM sessions
-        WHERE leave_ts IS NOT NULL AND leave_ts - join_ts BETWEEN 0 AND 604800;
+        WHERE leave_ts IS NOT NULL AND leave_ts - join_ts BETWEEN 0 AND 604800;   -- сессия длиннее недели — это потерянный выход, не считаем
+    -- счётчики игрока по вайпу для «Статистики сервера»: PvP-убийства/смерти, все смерти, убитые NPC
+    CREATE TABLE IF NOT EXISTS pstat(
+        wipe_id INTEGER NOT NULL, sid TEXT NOT NULL,
+        kills INTEGER NOT NULL DEFAULT 0, pdeaths INTEGER NOT NULL DEFAULT 0,
+        deaths INTEGER NOT NULL DEFAULT 0, npc INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (wipe_id, sid)) WITHOUT ROWID;
+    -- сколько событий в вайпе и их границы по времени (ts > 0) — для списка периодов и дат
+    CREATE TABLE IF NOT EXISTS wipe_stats(
+        wipe_id INTEGER PRIMARY KEY, n INTEGER NOT NULL, lo REAL NOT NULL, hi REAL NOT NULL);
+    -- выборки по типу события и датам («всё время», «выбрать даты», жалобы, сохранения)
+    CREATE INDEX IF NOT EXISTS ix_ev_kind ON events(kind, ts);
+    CREATE INDEX IF NOT EXISTS ix_ev_ts ON events(ts);
 """
+DERIVED_TABLES = ("player_wipe", "sessions", "pstat", "wipe_stats")
 
-MAX_SESSION = 604800
-
+# PvP — как в старом summary(): убийство, где известны оба игрока и это не одно лицо
+_PVP = "kind='kill' AND a IS NOT NULL AND b IS NOT NULL AND a!=b"
+PSTAT_REBUILD = f"""
+    INSERT INTO pstat(wipe_id, sid, kills, pdeaths, deaths, npc)
+    SELECT wipe_id, s, SUM(k), SUM(pd), SUM(d), SUM(np) FROM (
+        SELECT wipe_id, b AS s, 1 AS k, 0 AS pd, 0 AS d, 0 AS np FROM events WHERE {_PVP}
+        UNION ALL SELECT wipe_id, a, 0, 1, 0, 0 FROM events WHERE {_PVP}
+        UNION ALL SELECT wipe_id, a, 0, 0, 1, 0 FROM events WHERE kind IN ('kill','died') AND a IS NOT NULL
+        UNION ALL SELECT wipe_id, b, 0, 0, 0, 1 FROM events WHERE kind='kill' AND a IS NULL AND b IS NOT NULL)
+    GROUP BY wipe_id, s
+"""
 
 class DerivedStore:
     """Методы StatsDB: пересчёт и обновление производных таблиц (примесь: нужны self.db, self.lock)."""
@@ -43,6 +65,11 @@ class DerivedStore:
                     " SELECT wipe_id, a AS s, ts FROM events WHERE a IS NOT NULL AND kind!='report'"
                     " UNION ALL SELECT wipe_id, b, ts FROM events WHERE b IS NOT NULL AND kind!='report')"
                     " GROUP BY wipe_id, s")
+                db.execute("DELETE FROM pstat")
+                db.execute(PSTAT_REBUILD)
+                db.execute("DELETE FROM wipe_stats")
+                db.execute("INSERT INTO wipe_stats(wipe_id, n, lo, hi) "
+                           "SELECT wipe_id, COUNT(*), MIN(ts), MAX(ts) FROM events WHERE ts > 0 GROUP BY wipe_id")
                 db.execute("DELETE FROM sessions")
                 db.execute(
                     "INSERT INTO sessions(sid, wipe_id, join_ts, leave_ts, reason) "
@@ -63,11 +90,12 @@ class DerivedStore:
                 raise
             self._open_sessions = None
             self.version += 1
+            self.epoch = getattr(self, "epoch", 0) + 1
 
     def drop_derived(self, wipe_id=None):
         """Убрать производные строки вайпа (или все) — когда удалены сами события."""
         with self.lock:
-            for t in ("player_wipe", "sessions"):
+            for t in DERIVED_TABLES:
                 if wipe_id is None:
                     self.db.execute(f"DELETE FROM {t}")
                 else:
@@ -76,13 +104,30 @@ class DerivedStore:
 
     def _open_map(self):
         if self._open_sessions is None:
-            self._open_sessions = {sid: i for sid, i in self.db.execute(
-                "SELECT sid, MAX(id) FROM sessions WHERE leave_ts IS NULL GROUP BY sid")}
+            self._open_sessions = dict(self.db.execute(
+                "SELECT sid, MAX(id) FROM sessions WHERE leave_ts IS NULL GROUP BY sid"))
         return self._open_sessions
+
+    def _pstat_add(self, wid, sid, col):
+        self.db.execute(f"INSERT INTO pstat(wipe_id, sid, {col}) VALUES(?,?,1) "
+                        f"ON CONFLICT(wipe_id, sid) DO UPDATE SET {col}={col}+1", (wid, sid))
 
     def derive_event(self, ts, wid, ev):
         """Обновить производные таблицы по только что записанному новому событию."""
         db = self.db
+        if ts > 0:
+            db.execute("INSERT INTO wipe_stats(wipe_id, n, lo, hi) VALUES(?,1,?,?) ON CONFLICT(wipe_id) DO UPDATE "
+                       "SET n=n+1, lo=min(lo, excluded.lo), hi=max(hi, excluded.hi)", (wid, ts, ts))
+        if ev.kind == "kill":
+            if ev.a and ev.b and ev.a != ev.b:
+                self._pstat_add(wid, ev.b, "kills")
+                self._pstat_add(wid, ev.a, "pdeaths")
+            if ev.a:
+                self._pstat_add(wid, ev.a, "deaths")
+            elif ev.b:
+                self._pstat_add(wid, ev.b, "npc")
+        elif ev.kind == "died" and ev.a:
+            self._pstat_add(wid, ev.a, "deaths")
         if ev.kind != "report":
             for sid in (ev.a, ev.b):
                 if sid:

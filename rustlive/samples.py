@@ -70,3 +70,73 @@ def fmt_int(n):
 def fmt_gb(mb):
     mb = float(mb or 0)
     return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+
+
+# ---------- подписи осей графиков (без Qt)
+WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+_STEPS = (1, 2, 2.5, 5, 10)
+
+
+def nice_ticks(lo, hi, maxn=5):
+    """«Круглые» значения шкалы (шаги 1-2-2.5-5 × 10^k), покрывающие [lo, hi]. Минимум два значения."""
+    import math
+    if hi - lo < 1e-9:
+        hi = lo + 1
+    raw = (hi - lo) / max(1, maxn - 1)
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(m * mag for m in _STEPS if m * mag >= raw - 1e-12)
+    start = math.floor(lo / step + 1e-9) * step
+    end = math.ceil(hi / step - 1e-9) * step
+    out, v = [], start
+    while v <= end + step * 1e-6:
+        out.append(round(v, 10))
+        v += step
+    return out
+
+
+def axis_scale(kind, top):
+    """(делитель, суффикс) для подписей шкалы: память в ГБ, сеть в КБ/с или МБ/с, сущности в тысячах."""
+    if kind == "mem":
+        return (1024.0, " GB") if top >= 1024 else (1.0, " MB")
+    if kind == "rate":
+        return ((1 << 20) * 1.0, " MB/s") if top >= (1 << 20) else ((1 << 10) * 1.0, " KB/s") if top >= (1 << 10) else (1.0, " B/s")
+    if kind == "ent":
+        return (1000.0, "k") if top >= 5000 else (1.0, "")
+    return (1.0, "")
+
+
+def axis_label(v, div, suffix):
+    return f"{v / div:g}{suffix}"
+
+
+def value_axis(kind, vals, floor_zero=True, cap=None):
+    """(значения шкалы, делитель, суффикс). cap — нижний «потолок» верха (например, число слотов сервера)."""
+    vals = [v for v in vals if v is not None]
+    hi = max(vals) if vals else 1.0
+    if cap:
+        hi = max(hi, cap)
+    lo = 0.0 if floor_zero or not vals else min(vals)
+    div, suf = axis_scale(kind, hi)
+    t = nice_ticks(lo / div, hi / div, 5)
+    return [x * div for x in t], div, suf
+
+
+def time_ticks(since, until, maxn=6):
+    """Метки времени по горизонтали: [(время, подпись)]. До суток — ЧЧ:ММ, длиннее — день недели и число."""
+    span = until - since
+    step = next((s for s in (900, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 172800) if span / s <= maxn), 172800)
+    off = time.localtime(since).tm_gmtoff or 0
+    t = -(-(since + off) // step) * step - off
+    out = []
+    while t <= until:
+        lt = time.localtime(t)
+        out.append((t, f"{WEEKDAYS[lt.tm_wday]} {lt.tm_mday}" if step >= 86400 else time.strftime("%H:%M", lt)))
+        t += step
+    return out
+
+
+def hover_time(ts, span_secs):
+    lt = time.localtime(ts)
+    if span_secs > 86400:
+        return f"{WEEKDAYS[lt.tm_wday]} {lt.tm_mday:02d}.{lt.tm_mon:02d} {time.strftime('%H:%M', lt)}"
+    return time.strftime("%H:%M", lt)

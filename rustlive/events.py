@@ -145,7 +145,7 @@ def new_player():
 # ============================================================
 
 RE_SEED = re.compile(r"proceduralmap\.(\d+)\.(-?\d+)\.\d+\.navmesh")
-DB_SCHEMA = 5
+DB_SCHEMA = 6
 BACKUPS_KEEP = 7
 
 
@@ -195,7 +195,7 @@ def parse_line(msg):
         return _ev("startup")
     if msg.startswith("BradleyAPC Spawned"):
         return _ev("bradley")
-    if msg.startswith("[EAC] Kicking ") or msg.startswith("Kicking "):
+    if msg.startswith(("[EAC] Kicking ", "Kicking ")):
         m = RE_EAC.match(msg)
         if m:
             sid, name, reason = m.groups()

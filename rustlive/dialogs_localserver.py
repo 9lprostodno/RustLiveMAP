@@ -5,19 +5,30 @@ from PySide6.QtWidgets import (
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
-from .serverparams import EXTRA, FLAGS, MAIN, flag_on, parse_bat, preview, validate
+from .serverparams import (
+    EXTRA, FLAGS, MAIN, MANDATORY, NEW_DEFAULTS, auto_ports, flag_on, legacy_to_extra, parse_bat, preview, validate,
+)
 
 
 class LocalServerParamsDialog(QDialog):
-    """Все параметры запуска RustDedicated. Заполнено — параметр попадёт в команду, пусто — его не будет."""
+    """Все параметры запуска RustDedicated. Заполнено — параметр попадёт в команду, пусто — его не будет.
+    Порт сервера и порт запросов подставляются от RCON порта (−1 / +1), пока их не поменяли руками.
+    new_server=True (мастер установки) — пустые поля получают значения нового сервера (NEW_DEFAULTS)."""
 
-    def __init__(self, params, extra, password, parent=None):
+    def __init__(self, params, extra, password, parent=None, new_server=False):
         super().__init__(parent)
         self.setWindowTitle("Параметры запуска сервера")
         self.setMinimumWidth(560)
         self.setMinimumHeight(320)
         self.password = password or ""
         self.fields = {}
+        params, extra = legacy_to_extra(params, extra)       # identity / IP убраны из окна — не теряем их
+        if new_server:
+            params = dict(params)
+            for k, v in NEW_DEFAULTS.items():
+                if not str(params.get(k) or "").strip():
+                    params[k] = v
+        self._auto = {}                                       # поле -> значение, подставленное автоматически
         form = QFormLayout()
         for key, label, kind, hint, rng in MAIN:
             form.addRow(label + ":", self._edit(key, kind, hint, rng, params))
@@ -35,13 +46,16 @@ class LocalServerParamsDialog(QDialog):
         for key, text, tip in FLAGS:
             cb = QCheckBox(f"{text} — {tip}")
             cb.setChecked(flag_on(params, key))
+            if key in MANDATORY:
+                cb.setEnabled(False)
+                cb.setToolTip("Обязательный параметр: отключить нельзя")
             cb.toggled.connect(self.refresh)
             self.flags[key] = cb
             fl.addWidget(cb)
         pw = QLabel("+rcon.password — берётся из поля «RCON пароль» в настройках (хранится зашифрованным)")
         pw.setStyleSheet("color:#9a9aa0")
         fl.addWidget(pw)
-        box_flags = QGroupBox("Обязательные параметры")
+        box_flags = QGroupBox("Флаги запуска")
         box_flags.setLayout(fl)
 
         self.extra = QLineEdit(extra or "")
@@ -88,11 +102,32 @@ class LocalServerParamsDialog(QDialog):
         scr = self.screen().availableGeometry() if self.screen() else None
         h = min(780, int(scr.height() * 0.85)) if scr else 700
         self.resize(680, h)
+        rc = self.fields["rcon.port"]
+        ap = auto_ports(rc.text())
+        if ap:                                    # что уже совпадает с RCON ±1 — считаем подставленным, оно следует за RCON
+            for k, v in zip(("server.port", "server.queryport"), ap, strict=True):
+                if self.fields[k].text().strip() == v:
+                    self._auto[k] = v
+        if new_server:
+            self.on_rcon_port()                   # новый сервер: пустые порты сразу от RCON
+        rc.textEdited.connect(self.on_rcon_port)
         self.refresh()
+
+    def on_rcon_port(self, *_):
+        """Порт сервера = RCON − 1, порт запросов = RCON + 1. Поле, изменённое руками, не трогаем."""
+        ap = auto_ports(self.fields["rcon.port"].text())
+        if not ap:
+            return
+        for k, v in zip(("server.port", "server.queryport"), ap, strict=True):
+            e = self.fields[k]
+            cur = e.text().strip()
+            if not cur or cur == self._auto.get(k):
+                e.setText(v)
+                self._auto[k] = v
 
     def _edit(self, key, kind, hint, rng, params):
         e = QLineEdit(str(params.get(key, "") or ""))
-        e.setPlaceholderText(("по умолчанию: " + hint) if hint else "не задавать")
+        e.setPlaceholderText(hint if hint.startswith("не ") else ("по умолчанию: " + hint) if hint else "не задавать")
         if rng:
             e.setToolTip(f"от {rng[0]} до {rng[1]}")
         e.textChanged.connect(self.refresh)
@@ -126,13 +161,15 @@ class LocalServerParamsDialog(QDialog):
             QMessageBox.warning(self, "Импорт", f"Не удалось прочитать файл:\n{e}")
             return
         params, pw, extra, warns = parse_bat(text)
+        params, extra = legacy_to_extra(params, extra)     # identity / IP из .bat -> в «прочие аргументы»
         if not params and not extra and not pw:
             QMessageBox.warning(self, "Импорт", "\n".join(warns) or "Параметры не найдены")
             return
         for k, e in self.fields.items():
             e.setText(str(params.get(k, "")))
-        if "rcon.web" in params:
-            self.flags["rcon.web"].setChecked(params["rcon.web"] == "1")
+        for fk in ("rcon.web", "-autoupdate"):
+            if fk in params:
+                self.flags[fk].setChecked(params[fk] == "1")
         self.extra.setText(extra)
         if pw and not self.password:
             self.password = pw

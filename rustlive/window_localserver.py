@@ -7,9 +7,9 @@ from PySide6.QtWidgets import QMessageBox
 
 from . import localserver as LS
 from . import steamsetup as SS
-from .config import map_output, pdir
+from .config import map_output, pdir, save_config
 from .dialogs_console import ServerConsoleDialog
-from .serverparams import build_args, validate
+from .serverparams import build_args, resolve_seed, validate
 from .workers import SteamWorker
 
 STOP_TIMEOUT = 90          # секунд на корректную остановку (save + quit), потом завершаем принудительно
@@ -57,15 +57,7 @@ class LocalServerMixin:
         return LS.running(self.ls_data_dir()) if self.ls_enabled() else None
 
     def ls_steamcmd_path(self, exe_dir=None):
-        p = str(self.cfg.get("ls_steamcmd") or "").strip()
-        if p and Path(p).is_file():
-            return Path(p)
-        if exe_dir:
-            for sub in ("steam", "steamcmd"):
-                c = SS.steamcmd_exe(Path(exe_dir).parent / sub)
-                if c.is_file():
-                    return c
-        return None
+        return LS.find_steamcmd(exe_dir or self.cfg.get("ls_root"), self.cfg.get("ls_steamcmd"))
 
     def refresh_ls_action(self):
         on = self.ls_enabled()
@@ -104,7 +96,13 @@ class LocalServerMixin:
             self._ls_was_alive = None
             self.refresh_ls_action()
             return
-        alive = self.ls_state() is not None
+        st0 = self.ls_state()
+        alive = st0 is not None
+        if alive and self._ls_was_alive is None:
+            # программа открылась (или сменили профиль), а наш сервер уже работает: после падения программы
+            # или выхода с «оставить сервер» — подхватываем его, не перезапуская
+            self._ls_say(f"Сервер уже работает (PID {st0['pid']}, запущен программой ранее) — программа снова "
+                         "следит за ним: консоль, автоперезапуск, остановка")
         stop = self._ls_stop
         if stop is not None:
             if not alive:
@@ -119,6 +117,7 @@ class LocalServerMixin:
                 if st:
                     LS.kill_tree(st["pid"])
                 self._ls_say("Сервер не завершился сам за %d с — остановлен принудительно" % STOP_TIMEOUT, "Warning")
+                stop["deadline"] = time.time() + 30            # не повторять сообщение, пока процесс исчезает
         elif self._ls_was_alive and not alive:
             self._ls_on_exit()
         elif self._ls_restart_at is not None and time.time() >= self._ls_restart_at and self._ls_phase is None:
@@ -245,6 +244,12 @@ class LocalServerMixin:
             self._ls_problem(f"Порт RCON {rport} уже занят: сервер, видимо, уже запущен (возможно, вне программы) "
                              "или порт использует другая программа.", auto)
             return
+        params, seed = resolve_seed(params)
+        if seed:                                   # сид 0 -> случайный; сохраняем, чтобы рестарты не меняли карту
+            cfg["ls_params"] = params
+            save_config(cfg)
+            self._ls_say(f"Сид 0: выбран случайный сид {seed} (сохранён в параметрах запуска — "
+                         "следующие перезапуски поднимут ту же карту)")
         data = self.ls_data_dir()
         log = LS.new_log_path(data)
         LS.prune_logs(data)

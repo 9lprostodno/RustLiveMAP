@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QAbstractItemView, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QFileDialog, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 from .updatecheck import DEFAULT_URL as DEFAULT_UPDATE_URL
-from .localserver import find_exe_dir
+from .localserver import find_exe_dir, find_steamcmd
 from .fsbackend import (
     make_backend,
     proto_of,
@@ -359,15 +359,6 @@ class WipesDialog(QDialog):
             QMessageBox.warning(self, "Границы вайпов", err)
         self.refill()
 
-    def merge(self):
-        w = self.current()
-        if w is None:
-            return
-        err = self.store.merge_wipe_back(w["id"])
-        if err:
-            QMessageBox.warning(self, "Границы вайпов", err)
-        self.refill()
-
 
 class _PickDialog(QDialog):
     """Список предложенных границ с галочками."""
@@ -522,7 +513,10 @@ class SettingsDialog(QDialog):
         self.ls_info.setWordWrap(True)
         self.ls_root.textChanged.connect(self._ls_check)
         self.ls_steamcmd = QLineEdit(str(cfg.get("ls_steamcmd") or ""))
-        self.ls_steamcmd.setPlaceholderText("steamcmd.exe — для обновления сервера (ставится мастером установки)")
+        self.ls_steamcmd.setPlaceholderText("steamcmd.exe не найден рядом с папкой сервера — укажите файл")
+        self.ls_steamcmd.textChanged.connect(self._ls_check)
+        self.sc_info = QLabel("")                   # «✓ Найден steamcmd: …» — поле с «Обзор…» только если сам не нашёлся
+        self.sc_info.setWordWrap(True)
         self.b_sc = QPushButton("Обзор…")
         self.b_sc.clicked.connect(self._browse_steamcmd)
         self.ls_update = QCheckBox("Обновлять сервер через steamcmd перед каждым запуском")
@@ -541,19 +535,26 @@ class SettingsDialog(QDialog):
         lr.addWidget(self.ls_root, 1)
         lr.addWidget(self.b_ls)
         lr.addWidget(self.b_inst)
-        sr = QHBoxLayout()
+        self.sc_row = QWidget()
+        sr = QHBoxLayout(self.sc_row)
+        sr.setContentsMargins(0, 0, 0, 0)
         sr.addWidget(self.ls_steamcmd, 1)
         sr.addWidget(self.b_sc)
-        ll = QVBoxLayout(self.box_ls)
+        self.ls_body = QWidget()                     # содержимое блока: скрыто, пока галочка не стоит
+        ll = QVBoxLayout(self.ls_body)
+        ll.setContentsMargins(0, 0, 0, 0)
         ll.addLayout(lr)
         ll.addWidget(self.ls_info)
-        ll.addLayout(sr)
+        ll.addWidget(self.sc_info)
+        ll.addWidget(self.sc_row)
         for w_ in (self.ls_update, self.ls_validate, self.ls_autorestart, self.ls_autostart, self.b_par):
             ll.addWidget(w_)
+        outer = QVBoxLayout(self.box_ls)
+        outer.addWidget(self.ls_body)
         self.box_ls.toggled.connect(self._ls_sync)
+        self._setup_mode(cfg)
         self._ls_check()
         self._ls_sync()
-        self._setup_mode(cfg)
 
         # общие настройки программы
         self.tray_on_close = QCheckBox("Крестик сворачивает программу в трей (выход — из меню значка)")
@@ -609,8 +610,15 @@ class SettingsDialog(QDialog):
         return int(v) if v.isdigit() and 1 <= int(v) <= 65535 else None
 
     def _ls_sync(self, *_):
-        """Сервер на этом ПК: адрес по умолчанию 127.0.0.1 (можно изменить), порт берётся из параметров запуска — в двух местах его не вводим."""
+        """Сервер на этом ПК: адрес по умолчанию 127.0.0.1 (можно изменить), порт берётся из параметров запуска — в двух местах его не вводим.
+        Карта и «Файлы сервера» при этом берутся из папки этого сервера: блок «Папка сервера» нужен только для удалённого."""
         on = self.box_ls.isChecked()
+        if self.ls_body.isVisible() != on or not getattr(self, "_ls_shown_once", False):
+            self._ls_shown_once = True
+            self.ls_body.setVisible(on)
+            if self.mode != "install":
+                self.box_src.setVisible(not on)
+            self.adjustSize()
         if on and self._ls_port() is None:
             self._ls_params["rcon.port"] = str(self.port.value())
         p = self._ls_port()
@@ -658,17 +666,30 @@ class SettingsDialog(QDialog):
                 return
         super().accept()
 
-    def _ls_check(self):
+    def _ls_check(self, *_):
         t = self.ls_root.text().strip()
+        if self.mode == "install":
+            self.ls_info.setText(f"Будет создано: {t}\\steam (steamcmd) и {t}\\rustds (файлы сервера)" if t else "")
+            self.sc_info.setVisible(False)
+            self.sc_row.setVisible(False)
+            return
+        d = find_exe_dir(t) if t else None
         if not t:
             self.ls_info.setText("")
-            return
-        if self.mode == "install":
-            self.ls_info.setText(f"Будет создано: {t}\\steam (steamcmd) и {t}\\rustds (файлы сервера)")
-            return
-        d = find_exe_dir(t)
-        self.ls_info.setText(f"✓ Найден RustDedicated: {d}" if d else
-                             "✗ RustDedicated не найден в этой папке — выберите другую или нажмите «Установить сервер…»")
+        else:
+            self.ls_info.setText(f"✓ Найден RustDedicated: {d}" if d else
+                                 "✗ RustDedicated не найден в этой папке — выберите другую или нажмите «Установить сервер…»")
+        sc = find_steamcmd(t, self.ls_steamcmd.text())
+        if sc is not None:
+            self.sc_info.setText(f"✓ Найден steamcmd: {sc}")
+            self.sc_info.setStyleSheet("")
+        else:
+            self.sc_info.setText("✗ steamcmd не найден рядом с папкой сервера — без него сервер не обновляется. "
+                                 "Укажите файл или нажмите «Установить сервер…»." if t else "")
+            self.sc_info.setStyleSheet("color:#f0c040")
+        self.sc_info.setVisible(bool(t) or sc is not None)
+        self.sc_row.setVisible(sc is None)
+        self.adjustSize()
 
     def _edit_ls_params(self):
         from .dialogs_localserver import LocalServerParamsDialog
@@ -757,7 +778,10 @@ class SettingsDialog(QDialog):
             cfg["rcon_host"] = (cfg.get("rcon_host") or "").strip() or "127.0.0.1"
             if self._ls_port():
                 cfg["rcon_port"] = self._ls_port()
-        if cfg["local_server"] and not cfg.get("srv_dir"):          # карту берём из папки этого же сервера
+        if cfg["local_server"]:          # карту и «Файлы сервера» берём из папки этого же сервера
             exe = find_exe_dir(cfg["ls_root"])
-            if exe:
-                cfg.update({"srv_proto": "local", "srv_ftp": False, "srv_dir": str(exe)})
+            cfg.update({"srv_proto": "local", "srv_ftp": False, "srv_root": "",
+                        "srv_dir": str(exe) if exe else cfg["ls_root"]})
+            c = cfg["ls_steamcmd"]
+            if c and (not Path(c).is_file() or find_steamcmd(cfg["ls_root"]) == Path(c)):
+                cfg["ls_steamcmd"] = ""          # нет такого файла или лежит на своём месте — ищется сам

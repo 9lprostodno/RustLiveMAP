@@ -3,37 +3,82 @@
 Модуль без Qt. Правило полей: заполнено — параметр попадает в команду, пусто — параметра нет (сервер берёт своё).
 Перечень взят из официальной вики Facepunch (Creating a server); всё, чего здесь нет, вводится в «прочие аргументы»."""
 
+import random
 import subprocess
 
 # (ключ, подпись, тип, подсказка по умолчанию, (мин, макс) или None)
 MAIN = (
     ("server.hostname", "Имя сервера", "str", "Rust server", None),
-    ("server.port", "Порт игры (UDP)", "int", "28015", (1, 65535)),
-    ("server.queryport", "Порт запросов (UDP)", "int", "", (1, 65535)),
+    ("server.port", "Порт сервера (UDP)", "int", "28015 (подставляется: RCON порт − 1)", (1, 65535)),
+    ("server.queryport", "Порт запросов (UDP)", "int", "не задавать (подставляется: RCON порт + 1)", (1, 65535)),
     ("rcon.port", "RCON порт (TCP)", "int", "28016", (1, 65535)),
-    ("server.worldsize", "Размер карты", "int", "3000", (1000, 6000)),
-    ("server.seed", "Seed карты", "int", "случайный", (0, 2147483647)),
-    ("server.maxplayers", "Слотов", "int", "50", (1, 5000)),
+    ("server.worldsize", "Размер карты", "int", "значение сервера Rust", (1000, 6000)),
+    ("server.seed", "Seed карты", "int", "1337 (0 — случайный при запуске)", (0, 2147483647)),
+    ("server.maxplayers", "Слотов", "int", "значение сервера Rust", (1, 5000)),
 )
 EXTRA = (
-    ("server.identity", "Identity (папка данных)", "str", "my_server_identity", None),
-    ("server.ip", "IP сервера", "str", "0.0.0.0", None),
     ("server.saveinterval", "Интервал сохранения, с", "int", "600", (10, 86400)),
     ("server.level", "Тип карты", "str", "Procedural Map", None),
 )
+# Убраны из окна (2026-11-30): identity и IP. У уже настроенного сервера они не теряются — окно переносит их
+# в «прочие аргументы» (смена identity = другая папка сохранений = пустой мир), а build_args пока передаёт как есть.
+LEGACY = ("server.identity", "server.ip")
+# Новый сервер (мастер установки): что подставить в пустые поля
+NEW_DEFAULTS = {"server.worldsize": "4250", "server.maxplayers": "200"}
+SEED_DEFAULT = "1337"          # пустой сид -> этот (передаётся явно); 0 -> случайный при запуске (resolve_seed)
 # флаги и «фиксированные» параметры: показываются всегда, значения по умолчанию включены
 FLAGS = (
     ("-batchmode", "-batchmode", "без графики (нужен для сервера)"),
     ("-silent-crashes", "-silent-crashes", "не показывать окно ошибки при падении"),
     ("-logfile", "-logfile", "писать вывод в файл лога (из него программа показывает консоль)"),
     ("rcon.web", "+rcon.web 1", "RCON по WebSocket (нужен программе)"),
+    ("-autoupdate", "-autoupdate",
+     "сервер сам завершается, когда в Steam выходит новая версия Rust; программа перезапускает его "
+     "и перед запуском обновляет через steamcmd (нужна галочка «Обновлять перед запуском» в настройках)"),
 )
-FLAG_DEFAULTS = {"-batchmode": "1", "-silent-crashes": "1", "-logfile": "1", "rcon.web": "1"}
+FLAG_DEFAULTS = {"-batchmode": "1", "-silent-crashes": "1", "-logfile": "1", "rcon.web": "1", "-autoupdate": "0"}
 ALL_FIELDS = MAIN + EXTRA
-KNOWN = {f[0] for f in ALL_FIELDS} | {"rcon.web", "rcon.password"}
+KNOWN = {f[0] for f in ALL_FIELDS} | {"rcon.web", "rcon.password"} | set(LEGACY)
+
+
+def auto_ports(rcon):
+    """RCON порт -> (порт сервера, порт запросов) = (RCON − 1, RCON + 1) или None, если порт не годится."""
+    try:
+        r = int(str(rcon).strip())
+    except (TypeError, ValueError):
+        return None
+    if not 2 <= r <= 65534:
+        return None
+    return str(r - 1), str(r + 1)
+
+
+def resolve_seed(params):
+    """Сид 0 = «случайный при запуске»: выбираем случайный и возвращаем (новые params, сид) — его надо сохранить,
+    чтобы следующий перезапуск поднял ту же карту (иначе каждый рестарт был бы вайпом). Иначе (params, None)."""
+    if str((params or {}).get("server.seed", "")).strip() != "0":
+        return params, None
+    seed = str(random.randint(1, 2147483647))
+    return dict(params, **{"server.seed": seed}), seed
+
+
+def legacy_to_extra(params, extra=""):
+    """identity / IP из сохранённых параметров -> в строку «прочих аргументов». -> (params без них, extra)."""
+    p = dict(params or {})
+    add = []
+    for k in LEGACY:
+        v = str(p.pop(k, "") or "").strip()
+        if v:
+            add.append(f'+{k} "{v}"' if " " in v else f"+{k} {v}")
+    extra = " ".join(x for x in [str(extra or "").strip(), *add] if x)
+    return p, extra
+
+
+MANDATORY = {"-silent-crashes"}     # всегда включены: без него упавший сервер зависает с окном ошибки, а перезапуск не срабатывает
 
 
 def flag_on(params, key):
+    if key in MANDATORY:
+        return True
     v = params.get(key)
     return FLAG_DEFAULTS.get(key, "") == "1" if v is None else str(v) == "1"
 
@@ -95,6 +140,11 @@ def build_args(params, password, logfile=None, extra=""):
     for key, *_ in ALL_FIELDS:
         if key in p:
             args += ["+" + key, p[key]]
+        elif key == "server.seed":
+            args += ["+server.seed", SEED_DEFAULT]          # пусто — стандартный сид, явно
+    for key in LEGACY:                                       # старые сохранённые параметры, которых нет в окне
+        if key in p:
+            args += ["+" + key, p[key]]
     if flag_on(params, "rcon.web"):
         args += ["+rcon.web", "1"]
     if password:
@@ -103,6 +153,8 @@ def build_args(params, password, logfile=None, extra=""):
         args.append("-silent-crashes")
     if logfile and flag_on(params, "-logfile"):
         args += ["-logfile", str(logfile)]
+    if flag_on(params, "-autoupdate"):
+        args.append("-autoupdate")
     args += split_args(extra)
     return args
 
@@ -195,6 +247,10 @@ def parse_bat(text):
             continue
         low = t.lower()
         if low in ("-batchmode", "-silent-crashes"):               # эти флаги у сервера под управлением программы всегда включены
+            k += 1
+            continue
+        if low == "-autoupdate":
+            fl["-autoupdate"] = "1"
             k += 1
             continue
         if low == "-logfile":

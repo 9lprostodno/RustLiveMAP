@@ -86,6 +86,9 @@ class MapMixin:
             world = info[0] if info else self._ask_world_size(None, "")
             if not world:
                 return
+            if self.render_worker and self.render_worker.isRunning():
+                QMessageBox.information(self, "Карта", "Идёт рендер другой карты — подождите.")
+                return
             self.cfg["world_size"] = int(world)
             self.cfg["map_path"] = path
             if info:
@@ -94,8 +97,6 @@ class MapMixin:
                 self.mark_map_current()
             save_config(self.cfg)
             self.view.set_world_size(world)
-            if self.render_worker and self.render_worker.isRunning():
-                return
             self._from_folder = False
             self.map_label.setText("Рисую карту из .map…")
             self.busy.show()
@@ -164,6 +165,7 @@ class MapMixin:
         if auto:                                   # без папки сами по сети карту берём только командой сервера
             return self.fetch_map_via_rcon()
         self.choose_local_map()
+        return None
 
     def auto_load_map(self):
         """Включена папка сервера — карту берём из неё сами (при запуске, смене сервера и сохранении настроек)."""
@@ -305,7 +307,7 @@ class MapMixin:
             ws = list(self.log_store.wipes_in_range(per[1], per[2]))
         return ws[-1] if ws else None
 
-    def sync_map_to_period(self, reset=True):
+    def sync_map_to_period(self):
         """Карта и Heatmap следуют за периодом: вайп периода -> его карта (текущая живая или из архива)."""
         w = self.period_wipe()
         cur = self.log_store.current_wipe()
@@ -317,7 +319,7 @@ class MapMixin:
     def apply_view_wipe(self, wid):
         shown = self.archive_wipe["id"] if self.archive_wipe else None
         if wid == shown:
-            return
+            return None
         if wid is None:
             self.archive_wipe = None
             self.log_store.set_view_wipe(None)
@@ -347,15 +349,16 @@ class MapMixin:
         self.refresh_details()
         self.refresh_server_tab()
         self.refresh_teams()
+        return None
 
     def assign_map_png(self, w=None):
         """Карта для выбранного вайпа: файл .map (рисуется и даёт подписи монументов) или готовый PNG."""
         w = w or self.archive_wipe or self.log_store.current_wipe()
         if not w:
-            return
+            return None
         kind = self.ask_map_kind("Карта вайпа", f"Какую карту загрузить для вайпа (сид {w['seed'] or 'неизвестен'})?")
         if not kind:
-            return
+            return None
         cur = self.log_store.current_wipe()
         is_cur = bool(cur and cur["id"] == w["id"])
         is_map = kind == ".map"
@@ -364,19 +367,19 @@ class MapMixin:
             str(maps_dir() if maps_dir().is_dir() else BASE_DIR),
             "Rust map (*.map)" if is_map else "Изображение (*.png *.jpg *.jpeg)")
         if not path:
-            return
+            return None
         if is_map:
             return self._assign_map_file(w, path, is_cur)
         img = QImage(path)
         if img.isNull() or img.width() != img.height():
             QMessageBox.warning(self, "Карта вайпа", "Нужна квадратная картинка.")
-            return
+            return None
         info = parse_render_name(Path(path).name)
         world = int((info[0] if info else 0) or w["world"] or self.cfg["world_size"])
         if not size_matches(img.width(), world):
             world = self._ask_world_size(world, f"{img.width()}×{img.height()} px")
             if not world:
-                return
+                return None
         dst = maps_dir() / map_file_name(world, w["seed"] or f"w{w['id']}")
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -387,7 +390,7 @@ class MapMixin:
                 shutil.copy2(dst, map_output())
         except OSError as e:
             QMessageBox.warning(self, "Карта вайпа", f"Не удалось сохранить: {e}")
-            return
+            return None
         if is_cur:
             self.cfg["map_seed"] = str(w["seed"])
             self.cfg["world_size"] = int(world)
@@ -399,6 +402,7 @@ class MapMixin:
         else:
             shrink_archive(dst)
             self._show_archive_map(w)
+        return None
 
     def _show_archive_map(self, w):
         if self.archive_wipe is not None and self.archive_wipe["id"] == w["id"]:
@@ -451,7 +455,8 @@ class MapMixin:
             if w["id"] in asked:
                 continue
             start, end = self.log_store.wipe_span(w)
-            f = lambda t: datetime.datetime.fromtimestamp(t).strftime("%d.%m.%Y")
+            def f(t):
+                return datetime.datetime.fromtimestamp(t).strftime("%d.%m.%Y")
             box = QMessageBox(self)
             box.setWindowTitle("Слишком длинный вайп")
             box.setText(f"Один вайп идёт с {f(start)} по {f(end)} — {int((end - start) / 86400)} дн.\n\n"
@@ -583,4 +588,6 @@ class MapMixin:
         QMessageBox.critical(self, "Ошибка рендера карты", err)
 
     def on_cursor(self, x, z):
-        self.coord_label.setText(f"X {x:.0f}  Z {z:.0f}  [{grid_ref(x, z, self.view.world_size)}]")
+        text = f"X {x:.0f}  Z {z:.0f}  [{grid_ref(x, z, self.view.world_size)}]"
+        if text != self.coord_label.text():
+            self.coord_label.setText(text)

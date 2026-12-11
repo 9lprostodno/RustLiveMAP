@@ -24,6 +24,9 @@ class CardsMixin:
     def refresh_server_tab(self):
         s = self.log_store.summary()
         gray = "color:#999"
+        if s is None:                     # считается в фоне — покажем, когда будет готово (сигнал db_ready)
+            self._set_html(self.server_view, "<i style='color:#999'>Считаю статистику за период…</i>")
+            return
         if not s["n_players"] and not s["events"]:
             self._set_html(self.server_view,
                            "<i style='color:#999'>Статистики пока нет. Она копится из консоли RCON, пока программа подключена к серверу.</i>")
@@ -126,7 +129,7 @@ class CardsMixin:
         esc = html.escape
         if sid:
             return f"<a href='player:{sid}'>{esc(name or sid)}</a>"
-        return esc(name)
+        return esc(name or "")
 
     def log_summary(self, sid):
         st = self.log_store.get(sid)
@@ -296,8 +299,9 @@ class CardsMixin:
 
         hp = p["health"]
         if hp is not None:
-            self.hp_bar.setValue(int(max(0, min(100, hp / p["max_health"] * 100))))
-            self.hp_bar.setFormat(f"{hp:.0f} / {p['max_health']:.0f} HP")
+            mx = p.get("max_health") or 100
+            self.hp_bar.setValue(int(max(0, min(100, hp / mx * 100))))
+            self.hp_bar.setFormat(f"{hp:.0f} / {mx:.0f} HP")
         else:
             self.hp_bar.setValue(0)
             self.hp_bar.setFormat(self.log_summary(p["steam_id"]) or "HP недоступно")

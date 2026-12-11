@@ -110,8 +110,10 @@ class ScreenMixin:
 
     def _place_fs_btn(self):
         vp = self.view.viewport()
-        self.fs_btn.move(max(8, vp.width() - self.fs_btn.width() - 12), max(8, vp.height() - self.fs_btn.height() - 12))
-        self.fs_btn.raise_()
+        x, y = max(8, vp.width() - self.fs_btn.width() - 12), max(8, vp.height() - self.fs_btn.height() - 12)
+        if self.fs_btn.x() != x or self.fs_btn.y() != y:      # зовётся и на каждый шаг прокрутки карты
+            self.fs_btn.move(x, y)
+            self.fs_btn.raise_()
 
     def _fill_screen_menu(self):
         m = self.fs_menu

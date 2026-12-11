@@ -53,7 +53,7 @@ class BuildMixin:
         tb.addAction(self.a_srv)
 
         a_set = QAction("⚙ Настройки", self)
-        a_set.setToolTip("Адрес сервера, RCON-пароль, папка логов (Ctrl+,)")
+        a_set.setToolTip("Адрес сервера, RCON-пароль, папка сервера (Ctrl+,)")
         a_set.triggered.connect(lambda *_: self.open_settings())
         tb.addAction(a_set)
 
@@ -376,7 +376,7 @@ class BuildMixin:
         # --- консоль сервера: буфер строк для отдельного окна «Консоль» (кнопка в панели инструментов) ---
         self.console_buf = deque(maxlen=5000)
         self._console_sinks = []
-        # раскладка по умолчанию: чат — колонка слева, статистика — колонка справа, 
+        # раскладка по умолчанию: чат — колонка слева, статистика — колонка справа
         self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
 
@@ -431,6 +431,8 @@ class BuildMixin:
         self.logs_label = QLabel("Статистика: —")
         self.map_label = QLabel("Карта не загружена")
         self.coord_label = QLabel("")
+        # постоянная ширина: иначе каждое движение мыши по карте перестраивает всю строку статуса
+        self.coord_label.setMinimumWidth(self.coord_label.fontMetrics().horizontalAdvance("X -00000  Z -00000  [AA00]") + 8)
         self._hp_note = ""
         self._srv_info = None
         self._mem_base = None

@@ -56,7 +56,8 @@ class FirstRunMixin:
             return
         cfg = self.cfg
         # шаг 2: параметры запуска (порт RCON уже подставлен из шага 1)
-        dlg = LocalServerParamsDialog(cfg.get("ls_params") or {}, cfg.get("ls_extra") or "", cfg.get("rcon_password"), self)
+        dlg = LocalServerParamsDialog(cfg.get("ls_params") or {}, cfg.get("ls_extra") or "", cfg.get("rcon_password"), self,
+                                      new_server=True)
         dlg.setWindowTitle("Установка сервера — шаг 2 из 2: параметры запуска")
         if dlg.exec() != QDialog.DialogCode.Accepted:
             QMessageBox.information(self, "Установка сервера",

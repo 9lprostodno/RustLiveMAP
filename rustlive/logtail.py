@@ -2,7 +2,6 @@
 
 import os
 import re
-from collections import deque
 
 CHUNK = 1024 * 1024
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -94,8 +93,3 @@ def latest_log(folder, prefix="output-"):
         return None
     files = [f for f in files if os.path.isfile(f)]
     return max(files, key=os.path.getmtime) if files else None
-
-
-class LineBuffer(deque):
-    def __init__(self, maxlen=5000):
-        super().__init__(maxlen=maxlen)

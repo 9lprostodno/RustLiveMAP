@@ -20,10 +20,6 @@ def command(exe=None):
     return f'"{exe}" --minimized' if exe else None
 
 
-def supported():
-    return _winreg() is not None and getattr(sys, "frozen", False)
-
-
 def is_enabled(reg=None):
     w = reg or _winreg()
     if w is None:

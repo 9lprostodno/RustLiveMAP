@@ -30,6 +30,28 @@ def find_exe_dir(root):
     return None
 
 
+def find_steamcmd(root, custom=""):
+    """steamcmd для обновления сервера: указанный файл, иначе рядом с папкой сервера — так его ставит мастер
+    установки (…/Server/steam/steamcmd.exe при …/Server/rustds). -> Path или None."""
+    from .steamsetup import steamcmd_exe
+    c = str(custom or "").strip()
+    if c and Path(c).is_file():
+        return Path(c)
+    if not root:
+        return None
+    r = Path(str(root))
+    bases = [r]
+    exe = find_exe_dir(root)
+    if exe is not None and exe.parent not in bases:
+        bases.insert(0, exe.parent)
+    for b in bases:
+        for sub in ("steam", "steamcmd", "."):
+            p = steamcmd_exe(b / sub)
+            if p.is_file():
+                return p
+    return None
+
+
 def log_dir(data_dir):
     return Path(data_dir) / "serverlogs"
 
@@ -154,8 +176,8 @@ def port_in_use(port, host="127.0.0.1", timeout=0.5):
 def spawn(exe_dir, args, log_path=None):
     """Запускает RustDedicated скрытым процессом. Возвращает pid. Бросает OSError при неудаче."""
     exe = Path(exe_dir) / EXE_NAME
-    kw = dict(cwd=str(exe_dir), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-              close_fds=True)
+    kw = {"cwd": str(exe_dir), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+              "close_fds": True}
     if IS_WIN:
         # RustDedicated сам создаёт окно консоли (AllocConsole), и CREATE_NO_WINDOW его не скрывает.
         # Поэтому процесс запускается с обычной консолью, но окно скрыто через STARTUPINFO (SW_HIDE):
@@ -197,7 +219,7 @@ def kill_tree(pid):
     """Принудительно завершает процесс вместе с дочерними."""
     if IS_WIN:
         subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True,
-                       creationflags=CREATE_NO_WINDOW, timeout=20)
+                       creationflags=CREATE_NO_WINDOW, timeout=20, check=False)
         return
     import signal
     try:

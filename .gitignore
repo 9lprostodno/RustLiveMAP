@@ -1,0 +1,22 @@
+# Рабочие данные программы (рядом с exe / корнем проекта): пароли, статистика игроков, карты, чат
+/config.json
+/config.json.*
+/data/
+/error.log
+
+# Сборка и окружение
+.venv/
+venv/
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+
+# Прочее
+.idea/
+.vscode/
+*.log
+*.db
+*.db-wal
+*.db-shm

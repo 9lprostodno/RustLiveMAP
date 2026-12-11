@@ -159,13 +159,12 @@ def load_profile(cfg, pid):
 def migrate_legacy(pid):
     # файлы старой версии (общие на всё приложение) -> в папку первого профиля
     set_active_profile(pid)
-    for name, dst in (("map.png", pdir() / "map.png"),):
-        src_f = DATA_DIR / name
-        if src_f.exists() and not dst.exists():
-            try:
-                shutil.move(str(src_f), str(dst))
-            except OSError as e:
-                print(f"Миграция {name}: {e}")
+    src_f, dst = DATA_DIR / "map.png", pdir() / "map.png"
+    if src_f.exists() and not dst.exists():
+        try:
+            shutil.move(str(src_f), str(dst))
+        except OSError as e:
+            log_error(f"Миграция map.png: {e}")
     legacy = pdir() / "legacy"
     for name in ("log_stats.json", "bases_state.json"):
         src_f = DATA_DIR / name
@@ -174,7 +173,7 @@ def migrate_legacy(pid):
             try:
                 shutil.move(str(src_f), str(legacy / name))
             except OSError as e:
-                print(f"Миграция {name}: {e}")
+                log_error(f"Миграция {name}: {e}")
 
 
 def ensure_profiles(cfg):
@@ -268,11 +267,8 @@ def save_config(cfg):
         tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
         tmp.write_text(json.dumps(vault.sealed_copy(cfg), indent=4, ensure_ascii=False), encoding="utf-8")
         # копию с открытыми паролями не оставляем: .bak из такого файла не делаем, а старую удаляем
-        if vault.available():
-            for f in (CONFIG_BAK, CONFIG_FILE):
-                if f.exists() and _file_has_plain(f):
-                    if f is CONFIG_BAK:
-                        f.unlink(missing_ok=True)
+        if vault.available() and CONFIG_BAK.exists() and _file_has_plain(CONFIG_BAK):
+            CONFIG_BAK.unlink(missing_ok=True)
         if CONFIG_FILE.exists() and not (vault.available() and _file_has_plain(CONFIG_FILE)):
             shutil.copy2(CONFIG_FILE, CONFIG_BAK)
         tmp.replace(CONFIG_FILE)                     # подмена файла целиком: обрыв записи его не портит

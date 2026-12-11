@@ -2,15 +2,17 @@
 
 import bisect
 import datetime
+import queue
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from .config import (
+    log_error,
     db_path,
 )
-from .dbderived import DERIVED_SQL, DerivedStore
+from .dbderived import DERIVED_SQL, DERIVED_TABLES, DerivedStore
 from .samples import SAMPLES_SQL, SamplesStore
 from .teams import TEAMS_SQL, TeamsStore
 from .events import (
@@ -23,13 +25,19 @@ from .events import (
     wipe_month,
 )
 from .heat import (
+    HEAT_AGG_REBUILD,
+    HEAT_AGG_SQL,
     HEAT_CELL_CAP,
+    HEAT_TABLES,
     HEAT_FLUSH,
     HEAT_INTERVAL,
+    HEAT_MAX_GAP,
+    HEAT_MAX_SPEED,
     HEAT_MOVE_EPS,
     day_int,
     heat_cell,
     heat_dims,
+    heat_path,
 )
 from .periods import (
     fmt_date,
@@ -42,6 +50,7 @@ class Replay:
     # Пересчёт статистики игрока по его строкам из БД (колонки, без разбора текста).
 
     SELECT = "SELECT ts, wipe_id, kind, a, b, a_name, b_name, x, z, cat, cause, ip FROM events"
+    SELECT_ID = "SELECT ts, wipe_id, kind, a, b, a_name, b_name, x, z, cat, cause, ip, id FROM events"   # + id строки
 
     def __init__(self, cur_wipe=None):
         self.players = {}
@@ -212,8 +221,96 @@ class Replay:
             p["spawn_at"] = ts
 
 
+class BgReader:
+    """Тяжёлые чтения базы в одном фоновом потоке со своим соединением (WAL: читатель не мешает записи и UI).
+    submit(key, fn, done): fn(conn) -> результат, затем done(key, результат) — вызывается в фоновом потоке.
+    Одинаковые ключи, ещё стоящие в очереди, не дублируются."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._q = queue.Queue()
+        self._pending = set()
+        self._mx = threading.Lock()
+        self._thread = None
+        self._closed = False
+
+    def submit(self, key, fn, done):
+        with self._mx:
+            if self._closed or key in self._pending:
+                return
+            self._pending.add(key)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="stats-bg", daemon=True)
+                self._thread.start()
+        self._q.put((key, fn, done))
+
+    def busy(self, key):
+        with self._mx:
+            return key in self._pending
+
+    def _run(self):
+        conn = None
+        while True:
+            item = self._q.get()
+            if item is None:
+                break
+            key, fn, done = item
+            res, err = None, None
+            try:
+                if conn is None:
+                    conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+                    conn.execute("PRAGMA query_only=1")
+                res = fn(conn)
+            except Exception as e:
+                err = e
+                log_error(f"Фоновый запрос статистики {key!r}: {e}")
+            with self._mx:
+                self._pending.discard(key)
+            if err is None:
+                try:
+                    done(key, res)
+                except Exception as e:
+                    log_error(f"Фоновый запрос статистики {key!r}, обработка: {e}")
+        if conn is not None:
+            conn.close()
+
+    def close(self, timeout=3.0):
+        with self._mx:
+            self._closed = True
+            t = self._thread
+        if t is not None:
+            self._q.put(None)
+            t.join(timeout)
+
+
+BACKUP_KEEP_OTHER = 5      # «перед очисткой/разделением/…» — столько последних копий каждого вида
+BACKUP_KEEP_SCHEMA = 3     # копии перед сменой схемы
+
+
+def rotate_backups(bdir):
+    """Удаляет старые копии: auto — оставляем BACKUPS_KEEP, ручные (manual) не трогаем,
+    остальные виды (before-clear, before-split, …) — по BACKUP_KEEP_OTHER, перед сменой схемы — BACKUP_KEEP_SCHEMA."""
+    groups = {}
+    for f in Path(bdir).glob("stats2-*.db"):
+        parts = f.stem.split("-", 3)
+        if len(parts) == 4:
+            groups.setdefault(parts[3], []).append(f)
+    groups["pre-schema"] = list(Path(bdir).glob("pre-schema-*.db"))
+    for tag, files in groups.items():
+        if tag == "manual":
+            continue
+        keep = BACKUPS_KEEP if tag == "auto" else BACKUP_KEEP_SCHEMA if tag == "pre-schema" else BACKUP_KEEP_OTHER
+        for old in sorted(files, key=lambda f: f.name if tag != "pre-schema" else f.name.split("-", 3)[-1])[:-keep]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+
 class StatsDB(TeamsStore, SamplesStore, DerivedStore):
-    # SQLite-хранилище одного сервера. Одно соединение под RLock: пишет ConsoleWorker (live), читает UI. Статистика не хранится счётчиками — считается из событий по выбранному вайпу.
+    # SQLite-хранилище одного сервера. Основное соединение под RLock: пишет ConsoleWorker (live), лёгкие чтения UI.
+    # Тяжёлые чтения (summary, «Все игроки» по датам) — в BgReader на отдельном соединении.
+    # Источник истины — events; счётчики (pstat, wipe_stats, player_wipe, sessions, heat_wipe/heat_day) — производные.
     # Публичный интерфейс совпадает со старым LogStore (get/has/name_of/n_players/alts/summary/apply_live/...).
 
     def __init__(self, path):
@@ -223,8 +320,15 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         self.wipe_cb = None          # вызывается (wipe_id, seed, world) при live-смене вайпа
         self.period = "current"      # "current" | None (всё время) | ("range", ts_с, ts_по) — выбранные даты
         self.version = 0             # растёт при каждой записи — для кэшей
-        self._cache = {}             # get(): карточки игроков
-        self._sum_cache = None       # summary(): (version, period, результат)
+        self.epoch = 0               # растёт при перестройке данных (вайпы, очистка): инкрементальные кэши — заново
+        self.pvp_version = 0         # растёт при каждом новом PvP-убийстве (Heatmap PvP)
+        self._max_ts = 0.0           # самое позднее время события в базе (см. get(): дочитывание карточек)
+        self.ready_cb = None         # вызывается (имя) из фонового потока, когда готов результат тяжёлого чтения
+        self.bg = BgReader(path)
+        self._bk_lock = threading.Lock()
+        self._bk_thread = None
+        self._cache = {}             # get(): ключ -> {"rep": Replay, "ver", "ts", "id"} (дочитывается по новым строкам)
+        self._sum_cache = None       # summary(): (ключ периода, результат, version, время)
         self._alts_cache = {}        # alts(): (sid, version) -> список
         self._starts = []            # времена начала вайпов (для bisect)
         self.view_wipe = None        # вайп, чья карта на экране (None — текущий): только у него показываем координаты
@@ -245,18 +349,31 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         try:
             self._auto_backup()
         except Exception as e:
-            print(f"Бэкап статистики: {e}")
+            log_error(f"Бэкап статистики: {e}")
+
+    def _notify(self, what):
+        cb = self.ready_cb
+        if cb:
+            try:
+                cb(what)
+            except Exception as e:
+                log_error(f"ready_cb: {e}")
 
     # ---- открытие / схема ----
     def _open(self):
         try:
             return self._connect_db()
         except sqlite3.DatabaseError as e:
-            print(f"БД статистики повреждена ({e}) — переименована в .corrupt")
+            log_error(f"БД статистики повреждена ({e}) — переименована в .corrupt")
             try:
                 self.path.replace(self.path.with_suffix(f".corrupt-{int(time.time())}"))
             except OSError:
                 pass
+            for ext in ("-wal", "-shm"):              # хвосты журнала старой базы нельзя применять к новой
+                try:
+                    Path(str(self.path) + ext).unlink()
+                except OSError:
+                    pass
             return self._connect_db()
 
     _need_derive = False
@@ -280,8 +397,8 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         if ver < DB_SCHEMA:
             if ver > 0:
                 self._backup_before_migrate(db, ver)
-            if ver < 5:
-                self._need_derive = True         # player_wipe и sessions появились в схеме 5: заполнить из events
+            if ver < 6:
+                self._need_derive = True         # player_wipe/sessions (5), pstat/wipe_stats (6): заполнить из events
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
                 CREATE TABLE IF NOT EXISTS wipes(
@@ -297,7 +414,7 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                 CREATE TABLE IF NOT EXISTS names(sid TEXT PRIMARY KEY, name TEXT, ts REAL);
                 CREATE TABLE IF NOT EXISTS ips(sid TEXT, ip TEXT, ts REAL, PRIMARY KEY(sid, ip));
                 CREATE INDEX IF NOT EXISTS ix_ips_ip ON ips(ip);
-                -- карта активности игроков: клетки 25 м, счётчики по дням (пока не заполняется)
+                -- карта активности игроков: клетки 25 м, счётчики по дням и игрокам (суммы — heat_wipe/heat_day)
                 CREATE TABLE IF NOT EXISTS heat(
                     wipe_id INTEGER NOT NULL, day INTEGER NOT NULL, sid TEXT NOT NULL,
                     cx INTEGER NOT NULL, cz INTEGER NOT NULL, n INTEGER NOT NULL, mv INTEGER NOT NULL DEFAULT 0,
@@ -312,19 +429,22 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                            CASE WHEN kind='died' THEN 'env' ELSE cat END AS cat, cause, x, y, z
                     FROM events WHERE kind IN ('kill','died') AND a IS NOT NULL;
                 CREATE VIEW IF NOT EXISTS v_pvp AS SELECT * FROM v_deaths WHERE cat='player';
-            """ + TEAMS_SQL + SAMPLES_SQL + DERIVED_SQL)
+            """ + TEAMS_SQL + SAMPLES_SQL + DERIVED_SQL + HEAT_AGG_SQL)
+            if ver < 6:
+                db.executescript("BEGIN;" + HEAT_AGG_REBUILD + "COMMIT;")    # суммы Heatmap из уже накопленных строк
             db.execute(f"PRAGMA user_version={DB_SCHEMA}")
         return db
 
     def _load_state(self):
         with self.lock:
-            self.names = {sid: name for sid, name in self.db.execute("SELECT sid, name FROM names")}
+            self.names = dict(self.db.execute("SELECT sid, name FROM names"))
             # ивенты, записанные раньше «сырым» текстом с координатами -> одно нормальное название
             self.db.execute("UPDATE events SET cause='Группа лодок (спавн)' "
                             "WHERE kind='event' AND cause LIKE 'Spawning roaming boat group%'")
             self._reload_wipes()
             cur = self.current_wipe()
             self._last_seed = cur["seed"] if cur else None
+            self._max_ts = self.db.execute("SELECT MAX(hi) FROM wipe_stats").fetchone()[0] or 0.0
 
     def _reload_wipes(self):
         self.wipes = [{"id": i, "seed": s, "world": w, "start": st} for i, s, w, st in
@@ -332,6 +452,10 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         self._starts = [w["start"] for w in self.wipes]
 
     def close(self):
+        self.bg.close()
+        t = self._bk_thread
+        if t is not None:
+            t.join(5.0)                  # не успела — .part удалится при следующем запуске
         with self.lock:
             try:
                 self.heat_flush(True)
@@ -351,32 +475,64 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                             (key, str(value)))
 
     # ---- бэкапы ----
-    def backup(self, tag="manual"):
-        with self.lock:
-            bdir = self.path.parent / "backups"
-            bdir.mkdir(exist_ok=True)
-            dst = bdir / f"stats2-{time.strftime('%Y%m%d-%H%M%S')}-{tag}.db"
-            out = sqlite3.connect(str(dst))
+    def _backup_to(self, conn, tag):
+        """VACUUM INTO во временный .part, затем переименование: недописанная копия не выглядит готовой.
+        Копия получается сжатой (без пустых страниц)."""
+        bdir = self.path.parent / "backups"
+        bdir.mkdir(exist_ok=True)
+        with self._bk_lock:
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            dst = bdir / f"stats2-{stamp}-{tag}.db"
+            k = 1
+            while dst.exists():
+                dst = bdir / f"stats2-{stamp}-{tag}.db".replace(f"-{tag}.db", f"{k}-{tag}.db")
+                k += 1
+            part = dst.with_name(dst.name + ".part")
             try:
-                self.db.backup(out)
-            finally:
-                out.close()
-            files = sorted(bdir.glob("stats2-*-auto.db"))
-            for old in files[:-BACKUPS_KEEP]:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
+                part.unlink()
+            except OSError:
+                pass
+            conn.execute("VACUUM INTO ?", (str(part),))
+            part.replace(dst)
+            rotate_backups(bdir)
             return dst
 
-    def _auto_backup(self):
-        bdir = self.path.parent / "backups"
-        today = time.strftime("%Y%m%d")
-        if any(bdir.glob(f"stats2-{today}-*-auto.db")) if bdir.exists() else False:
-            return
+    def backup(self, tag="manual"):
+        """Синхронная копия (перед опасными операциями и по кнопке): блокирует запись на время копирования."""
         with self.lock:
-            if self.db.execute("SELECT 1 FROM events LIMIT 1").fetchone():
-                self.backup("auto")
+            return self._backup_to(self.db, tag)
+
+    def backup_snapshot(self, tag="manual"):
+        """Копия со своего соединения (снимок WAL): запись консоли на это время не останавливается."""
+        conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
+        try:
+            return self._backup_to(conn, tag)
+        finally:
+            conn.close()
+
+    def _auto_backup(self):
+        """Раз в день при открытии — в фоне, отдельным соединением: запуск программы не ждёт копирования."""
+        bdir = self.path.parent / "backups"
+        if bdir.exists():
+            for f in bdir.glob("*.part"):           # остатки прерванного копирования
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            if any(bdir.glob(f"stats2-{time.strftime('%Y%m%d')}-*-auto.db")):
+                return
+        with self.lock:
+            if not self.db.execute("SELECT 1 FROM events LIMIT 1").fetchone():
+                return
+
+        def run():
+            try:
+                self.backup_snapshot("auto")
+            except Exception as e:
+                log_error(f"Автобэкап статистики: {e}")
+
+        self._bk_thread = threading.Thread(target=run, name="stats-backup", daemon=True)
+        self._bk_thread.start()
 
     # ---- вайпы ----
     def current_wipe(self):
@@ -438,12 +594,13 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             self._reload_wipes()
             self._last_seed = seed
             self.version += 1
+            self.epoch += 1
             if self.current_wipe()["id"] == c.lastrowid:
                 if live and had_seeded and self.wipe_cb:
                     try:
                         self.wipe_cb(c.lastrowid, seed, world)
                     except Exception as e:
-                        print(f"wipe_cb: {e}")
+                        log_error(f"wipe_cb: {e}")
 
     # ---- период ----
     def set_period(self, period):
@@ -479,7 +636,8 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         if isinstance(self.period, tuple):
             d1 = datetime.date.fromtimestamp(self.period[1])
             d2 = datetime.date.fromtimestamp(self.period[2] - 1)
-            f = lambda d: d.strftime("%d.%m.%Y")
+            def f(d):
+                return d.strftime("%d.%m.%Y")
             return f(d1) if d1 == d2 else f"{f(d1)} — {f(d2)}"
         cur = self.current_wipe()
         return "текущий вайп" + (" (неполные данные)" if cur and cur["start"] <= 0 else "")
@@ -488,7 +646,7 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         """{id вайпа: (событий, первое ts, последнее ts)}"""
         with self.lock:
             return {wid: (n, lo, hi) for wid, n, lo, hi in self.db.execute(
-                "SELECT wipe_id, COUNT(*), MIN(ts), MAX(ts) FROM events WHERE ts > 0 GROUP BY wipe_id")}
+                "SELECT wipe_id, n, lo, hi FROM wipe_stats WHERE n > 0")}
 
     def wipe_span(self, w):
         """(начало, конец) вайпа в ts; начало неизвестно — по первому событию; конец None у текущего."""
@@ -542,7 +700,7 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             self.backup("before-delete")
             try:
                 self.db.execute("BEGIN")
-                for tbl in ("events", "heat", "heat_cover"):
+                for tbl in ("events",) + HEAT_TABLES:
                     self.db.execute(f"DELETE FROM {tbl} WHERE wipe_id=?", (wid,))
                 self.db.execute("DELETE FROM wipes WHERE id=?", (wid,))
                 self.db.execute("COMMIT")
@@ -557,6 +715,7 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                 self.view_wipe = None
             self._reload_wipes()
             self.version += 1
+            self.epoch += 1
         return None
 
     def merge_wipe_back(self, wid):
@@ -609,7 +768,8 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         if w["start"] > 0:
             return "с " + fmt_date(datetime.date.fromtimestamp(w["start"]))
         with self.lock:
-            lo = self.db.execute("SELECT MIN(ts) FROM events WHERE wipe_id=? AND ts > 0", (w["id"],)).fetchone()[0]
+            r = self.db.execute("SELECT lo FROM wipe_stats WHERE wipe_id=? AND n > 0", (w["id"],)).fetchone()
+            lo = r[0] if r else None
         if lo:
             return "с " + fmt_date(datetime.date.fromtimestamp(lo)) + " (по данным)"
         return "(дата неизвестна)"
@@ -617,7 +777,7 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
     def date_bounds(self):
         # (первая, последняя) дата событий в базе или None
         with self.lock:
-            lo, hi = self.db.execute("SELECT MIN(ts), MAX(ts) FROM events WHERE ts > 0").fetchone()
+            lo, hi = self.db.execute("SELECT MIN(lo), MAX(hi) FROM wipe_stats WHERE n > 0").fetchone()
         if lo is None:
             return None
         return datetime.date.fromtimestamp(lo), datetime.date.fromtimestamp(hi)
@@ -658,13 +818,14 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
 
     # ---- Heatmap: накопление позиций ----
     def heat_sample(self, ts, players, world):
-        """Вызывать часто (каждое обновление списка игроков): сама ограничивает частоту."""
+        """Вызывать часто (каждое обновление списка игроков): сама ограничивает частоту.
+        -> True, если позиции сняты (раз в HEAT_INTERVAL)."""
         if ts - self._heat_t < HEAT_INTERVAL:
-            return
+            return False
         with self.lock:
             cur = self.current_wipe()
             if not cur:
-                return
+                return False
             dt = ts - self._heat_t if self._heat_t else 0.0
             self._heat_t = ts
             wid = cur["id"]
@@ -682,9 +843,17 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                     continue
                 sid = p["steam_id"]
                 seen.add(sid)
-                prev = self._heat_prev.get(sid)
-                moving = prev is not None and ((x - prev[0]) ** 2 + (z - prev[1]) ** 2) ** 0.5 >= HEAT_MOVE_EPS
-                self._heat_prev[sid] = (x, z)
+                prev = self._heat_prev.get(sid)              # (x, z, ts) прошлого замера
+                dist = ((x - prev[0]) ** 2 + (z - prev[1]) ** 2) ** 0.5 if prev else 0.0
+                moving = prev is not None and dist >= HEAT_MOVE_EPS
+                self._heat_prev[sid] = (x, z, ts)
+                if moving:
+                    gap = ts - prev[2]
+                    if 0 < gap <= HEAT_MAX_GAP and dist <= HEAT_MAX_SPEED * gap:
+                        # путь между замерами: промежуточные клетки — «прошёл через» (только mv)
+                        for px, pz in heat_path(prev[0], prev[1], x, z, world)[:-1]:
+                            if 0 <= px < n and 0 <= pz < n:
+                                self._heat_buf.setdefault((wid, day, sid, px, pz), [0, 0])[1] += 1
                 cx, cz = heat_cell(x, z, world)
                 e = self._heat_buf.setdefault((wid, day, sid, min(max(cx, 0), n - 1), min(max(cz, 0), n - 1)), [0, 0])
                 e[0] += 1
@@ -693,13 +862,16 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             for sid in list(self._heat_prev):
                 if sid not in seen:
                     del self._heat_prev[sid]
+            return True
 
-    def heat_flush(self, force=False):
+    def heat_flush(self, force=False, every=HEAT_FLUSH):
+        """Сброс накопленных позиций в БД не чаще, чем раз в every секунд (force — сразу).
+        Пока Heatmap на экране, окно зовёт с every=HEAT_LIVE_FLUSH — чтобы следы появлялись почти сразу."""
         with self.lock:
             if not self._heat_buf and not self._heat_secs:
                 return
             now = time.time()
-            if not force and now - self._heat_flushed < HEAT_FLUSH:
+            if not force and now - self._heat_flushed < every:
                 return
             rows = [(w, d, sid, cx, cz, n, mv) for (w, d, sid, cx, cz), (n, mv) in self._heat_buf.items()]
             covers = [(w, d, secs) for (w, d), secs in self._heat_secs.items()]
@@ -713,7 +885,7 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                     "ON CONFLICT(wipe_id, day) DO UPDATE SET secs=secs+excluded.secs", covers)
                 self.db.execute("COMMIT")
             except Exception as e:
-                print(f"Ошибка записи heat: {e}")
+                log_error(f"Ошибка записи heat: {e}")
                 try:
                     self.db.execute("ROLLBACK")
                 except Exception:
@@ -725,37 +897,49 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             self.heat_version += 1
 
     # ---- Heatmap: чтение ----
-    def heat_move(self, wipe_id, t1=None, t2=None, idle=False, sid=None):
+    def heat_move(self, wipe_id, t1=None, t2=None, idle=False, sid=None, db=None):
         """Передвижение: {(cx, cz): отсчётов} по вайпу и (необязательно) датам [t1, t2).
-        idle=False — только отсчёты «в движении», True — все (и стоящие)."""
-        self.heat_flush(True)
+        idle=False — только отсчёты «в движении», True — все (и стоящие).
+        Общая карта читается из готовых сумм (heat_wipe / heat_day), карта игрока — из heat по индексу игрока.
+        Несброшенный буфер (до HEAT_FLUSH сек) не учитывается: карта обновляется раз в минуту."""
         col = "n" if idle else "mv"
-        sql = f"SELECT cx, cz, SUM(MIN({col}, {HEAT_CELL_CAP})) FROM heat WHERE wipe_id=?"
         args = [wipe_id]
         if sid:
-            sql += " AND sid=?"
+            sql = f"SELECT cx, cz, SUM(MIN({col}, {HEAT_CELL_CAP})) FROM heat WHERE wipe_id=? AND sid=?"
             args.append(sid)
-        if t1 is not None:
-            sql += " AND day BETWEEN ? AND ?"
+            if t1 is not None:
+                sql += " AND day BETWEEN ? AND ?"
+                args += [day_int(t1), day_int(t2 - 1)]
+            sql += f" GROUP BY cx, cz HAVING SUM({col}) > 0"
+        elif t1 is None:
+            sql = f"SELECT cx, cz, {col} FROM heat_wipe WHERE wipe_id=? AND {col} > 0"
+        else:
+            sql = (f"SELECT cx, cz, SUM({col}) FROM heat_day WHERE wipe_id=? AND day BETWEEN ? AND ? "
+                   f"GROUP BY cx, cz HAVING SUM({col}) > 0")
             args += [day_int(t1), day_int(t2 - 1)]
-        sql += f" GROUP BY cx, cz HAVING SUM({col}) > 0"
+        if db is not None:                       # фоновое соединение (BgReader): без общего lock
+            return {(cx, cz): v for cx, cz, v in db.execute(sql, args)}
         with self.lock:
             return {(cx, cz): v for cx, cz, v in self.db.execute(sql, args)}
 
-    def heat_pvp(self, wipe_id, world, t1=None, t2=None):
+    def heat_pvp(self, wipe_id, world, t1=None, t2=None, db=None):
         """PvP: {(cx, cz): убийств игрока игроком} по вайпу и (необязательно) времени [t1, t2)."""
-        sql = "SELECT x, z FROM events WHERE kind='kill' AND cat='player' AND wipe_id=? AND x IS NOT NULL"
+        sql = "SELECT x, z FROM events WHERE kind='kill' AND cat='player' AND wipe_id=? AND x IS NOT NULL AND z IS NOT NULL"
         args = [wipe_id]
         if t1 is not None:
             sql += " AND ts >= ? AND ts < ?"
             args += [t1, t2]
         out = {}
         gx = heat_dims(world)[0]
-        with self.lock:
-            for x, z in self.db.execute(sql, args):
-                cx, cz = heat_cell(x, z, world)
-                if 0 <= cx < gx and 0 <= cz < gx:
-                    out[(cx, cz)] = out.get((cx, cz), 0) + 1
+        if db is None:
+            with self.lock:
+                rows = self.db.execute(sql, args).fetchall()
+        else:
+            rows = db.execute(sql, args).fetchall()
+        for x, z in rows:
+            cx, cz = heat_cell(x, z, world)
+            if 0 <= cx < gx and 0 <= cz < gx:
+                out[(cx, cz)] = out.get((cx, cz), 0) + 1
         return out
 
     def _ingest(self, ts, msg, uniq, live):
@@ -775,6 +959,12 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
              ev.num, uniq))
         if cur.rowcount:                          # дубль (uniq уже был) производные данные не трогает
             self.derive_event(ts, wid, ev)
+            if ev.kind == "kill" and ev.cat == "player":
+                self.pvp_version += 1
+            if ts < self._max_ts - self.CARD_SLACK:
+                self.epoch += 1                   # строка «из прошлого»: дочитывание карточек её бы не нашло
+            elif ts > self._max_ts:
+                self._max_ts = ts
         for sid, name in ((ev.a, ev.a_name), (ev.b, ev.b_name)):
             if sid and name:
                 self.db.execute(
@@ -811,49 +1001,83 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         with self.lock:
             self.backup("before-clear")
             self.db.execute("BEGIN")
-            if wipe_id is None:
-                for t in ("events", "names", "ips", "wipes", "heat", "heat_cover", "player_wipe", "sessions",
-                          "team_members", "team_seen", "team_chat"):
-                    self.db.execute(f"DELETE FROM {t}")
-                self._open_sessions = None
-                self.names = {}
-                self._last_seed = None
-            else:
-                self.db.execute("DELETE FROM events WHERE wipe_id=?", (wipe_id,))
-                self.db.execute("DELETE FROM heat WHERE wipe_id=?", (wipe_id,))
-                self.db.execute("DELETE FROM heat_cover WHERE wipe_id=?", (wipe_id,))
-                self.db.execute("DELETE FROM player_wipe WHERE wipe_id=?", (wipe_id,))
-                self.db.execute("DELETE FROM sessions WHERE wipe_id=?", (wipe_id,))
-                self._open_sessions = None
-                cur = self.current_wipe()
-                if cur and cur["id"] != wipe_id:
-                    self.db.execute("DELETE FROM wipes WHERE id=?", (wipe_id,))
-            self.db.execute("COMMIT")
+            try:
+                self._clear_rows(wipe_id)
+                self.db.execute("COMMIT")
+            except Exception:
+                try:
+                    self.db.execute("ROLLBACK")          # иначе транзакция осталась бы открытой и сломала бы все записи
+                except Exception:
+                    pass
+                raise
             self._reload_wipes()
             self.version += 1
+            self.epoch += 1
             self._cache.clear()
 
+    def _clear_rows(self, wipe_id):
+        if wipe_id is None:
+            for t in ("events", "names", "ips", "wipes", "team_members", "team_seen", "team_chat") + HEAT_TABLES \
+                    + DERIVED_TABLES:
+                self.db.execute(f"DELETE FROM {t}")
+            self._open_sessions = None
+            self.names = {}
+            self._last_seed = None
+            self._heat_buf.clear()                   # несброшенные позиции относятся к стёртым вайпам
+            self._heat_secs.clear()
+        else:
+            for k in [k for k in self._heat_buf if k[0] == wipe_id]:
+                del self._heat_buf[k]
+            for k in [k for k in self._heat_secs if k[0] == wipe_id]:
+                del self._heat_secs[k]
+            for t in ("events",) + HEAT_TABLES + DERIVED_TABLES:
+                self.db.execute(f"DELETE FROM {t} WHERE wipe_id=?", (wipe_id,))
+            self._open_sessions = None
+            cur = self.current_wipe()
+            if cur and cur["id"] != wipe_id:
+                self.db.execute("DELETE FROM wipes WHERE id=?", (wipe_id,))
+
     # ---- чтение из UI ----
+    CARD_CACHE = 40          # столько карточек игроков держим (у каждой — свой Replay, дочитываемый по новым строкам)
+    CARD_SLACK = 600         # новые строки ищем с запасом по времени (сек); строка старше — _ingest меняет epoch
+
     def get(self, sid):
-        # Результат кэшируется и отдаётся без копирования — менять его нельзя (только читать).
+        """Статистика игрока за выбранный период (Replay его событий).
+        Первый раз — полный проход; дальше дочитываются только новые строки (id больше прочитанного), поэтому
+        живой сервер не заставляет пересчитывать карточку целиком. Перестройка данных (epoch) — проход заново.
+        Результат отдаётся без копирования — менять его нельзя (только читать)."""
         with self.lock:
             sc, sp = self._scope()
-            key = (sid, tuple(sp), sc, self.version)
-            if key in self._cache:
-                return self._cache[key]
-            rows = self.db.execute(
-                f"{Replay.SELECT} WHERE (a=? OR b=?) AND {sc} ORDER BY ts, id", [sid, sid] + sp).fetchall()
-            p = None
-            if rows:
-                cur = self.current_wipe()
-                rep = Replay(self.view_wipe if self.view_wipe is not None else (cur["id"] if cur else None))
-                for row in rows:
-                    rep.apply(row)
-                p = rep.players.get(sid)
-            if len(self._cache) > 40:
-                self._cache.clear()
-            self._cache[key] = p
-            return p
+            cur = self.current_wipe()
+            coord = self.view_wipe if self.view_wipe is not None else (cur["id"] if cur else None)
+            key = (sid, sc, tuple(sp), coord, self.epoch)
+            ent = self._cache.pop(key, None)
+            if ent is not None and ent["ver"] != self.version:
+                rows = self.db.execute(
+                    f"{Replay.SELECT_ID} WHERE (a=? OR b=?) AND ts >= ? AND id > ? AND {sc} ORDER BY ts, id",
+                    [sid, sid, ent["ts"] - self.CARD_SLACK, ent["id"]] + sp).fetchall()
+                if rows and rows[0][0] < ent["ts"]:
+                    ent = None                     # пришло событие «из прошлого» — порядок нарушен, считаем заново
+                else:
+                    self._feed(ent, rows)
+            if ent is None:
+                ent = {"rep": Replay(coord), "ts": 0.0, "id": 0}
+                self._feed(ent, self.db.execute(
+                    f"{Replay.SELECT_ID} WHERE (a=? OR b=?) AND {sc} ORDER BY ts, id", [sid, sid] + sp).fetchall())
+            ent["ver"] = self.version
+            self._cache[key] = ent                 # в конец: самые старые карточки вытесняются первыми
+            while len(self._cache) > self.CARD_CACHE:
+                self._cache.pop(next(iter(self._cache)))
+            return ent["rep"].players.get(sid)
+
+    @staticmethod
+    def _feed(ent, rows):
+        """Строки Replay.SELECT_ID (по порядку ts, id) -> в Replay карточки; запоминаем последние ts и id."""
+        rep = ent["rep"]
+        for row in rows:
+            rep.apply(row[:-1])
+            ent["ts"] = max(ent["ts"], row[0])
+            ent["id"] = max(ent["id"], row[-1])
 
     def has(self, sid):
         with self.lock:
@@ -873,24 +1097,16 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         return getattr(self, "_all_stamp", 0)
 
     def _all_bg(self, key, sc, sp):
-        res = None
-        db = None
-        try:
-            db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
-            rows = self._all_query(db, sc, sp)
+        def fn(conn):
+            return self._all_query(conn, sc, sp)
+
+        def done(_k, rows):
             with self.lock:
-                names = dict(self.names)
-            res = [(sid, names.get(sid) or sid, ts) for sid, ts in rows]
-        except Exception as e:
-            print(f"Все игроки: {e}")
-        finally:
-            if db is not None:
-                db.close()
-            with self.lock:
-                if res is not None:
-                    self._all_cache = (key, res, time.time())
-                    self._all_stamp = self.all_stamp() + 1
-                self._all_busy = False
+                res = [(sid, self.names.get(sid) or sid, ts) for sid, ts in rows]
+                self._all_cache = (key, res, time.time())
+                self._all_stamp = self.all_stamp() + 1
+            self._notify("all")
+        self.bg.submit(("all", key[1]), fn, done)
 
     def all_players(self):
         """Все игроки, встречавшиеся в событиях выбранного периода: [(sid, ник, последняя активность)].
@@ -922,10 +1138,9 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                 self._all_stamp = self.all_stamp() + 1
                 return res
             if c and c[0][1] == self.period:
-                if time.time() - c[2] >= self.ALL_TTL and not getattr(self, "_all_busy", False):
-                    self._all_busy = True
+                if time.time() - c[2] >= self.ALL_TTL:
                     sc, sp = self._scope()
-                    threading.Thread(target=self._all_bg, args=(key, sc, sp), daemon=True).start()
+                    self._all_bg(key, sc, sp)
                 return c[1]
             sc, sp = self._scope()
             rows = self._all_query(self.db, sc, sp)
@@ -961,78 +1176,131 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             self._alts_cache[key] = res
             return res
 
-    def summary(self):
-        # тяжёлые запросы по всей БД — пересчитываем только после изменения данных или смены периода
-        with self.lock:
-            c = self._sum_cache
-            if c and c[0] == self.version and c[1] == self.period:
-                return c[2]
-            res = self._compute_summary()
-            self._sum_cache = (self.version, self.period, res)
-            return res
+    SUMMARY_TTL = 10.0   # «Статистика сервера» при живом сервере пересчитывается не чаще, чем раз в столько секунд
 
-    def _compute_summary(self):
+    def summary(self):
+        """Сводка по серверу за выбранный период. Считается в фоне (отдельное соединение), UI не ждёт:
+        отдаём прошлый результат этого периода (не старше SUMMARY_TTL после изменения данных) и заказываем
+        пересчёт; когда он готов — ready_cb("summary"). Для нового периода, пока не посчитано, — None."""
         with self.lock:
             sc, sp = self._scope()
-            q = lambda sql, extra=(): self.db.execute(sql.replace("{sc}", sc), list(extra) + sp).fetchall()
+            ids = None if is_range_period(self.period) else self._scope_ids()
+            pkey = (sc, tuple(sp), self.epoch)
+            c = self._sum_cache
+            fresh = c and c[0] == pkey and (c[2] == self.version or time.time() - c[3] < self.SUMMARY_TTL)
+            if fresh:
+                return c[1]
+            ver = self.version
+            names = self.names                     # читаем в фоне без копирования: словарь только пополняется
+
+        def fn(conn):
+            return self._compute_summary(conn, sc, sp, ids, names)
+
+        def done(_k, res):
+            with self.lock:
+                self._sum_cache = (pkey, res, ver, time.time())
+            self._notify("summary")
+        self.bg.submit(("summary",), fn, done)     # одна в очереди: устаревший результат перезакажется следом
+        return c[1] if c and c[0] == pkey else None
+
+    def summary_now(self):
+        """То же, но сразу и в текущем потоке (тесты, отчёты)."""
+        with self.lock:
+            sc, sp = self._scope()
+            ids = None if is_range_period(self.period) else self._scope_ids()
+            return self._compute_summary(self.db, sc, sp, ids, self.names)
+
+    @staticmethod
+    def _compute_summary(db, sc, sp, ids, names):
+        """ids — вайпы периода (None — все) для счётчиков pstat/player_wipe/sessions; для диапазона дат
+        (is_range) счётчики по вайпам не подходят — считаем прямо по events (индексы kind/ts)."""
+        def q(sql, extra=()):
+            return db.execute(sql.replace("{sc}", sc), list(extra) + sp).fetchall()
+        rng = sc.startswith("ts ")
+        if not rng:
+            if ids is None:
+                wc, wp = "1=1", []
+            elif not ids:
+                wc, wp = "0", []
+            else:
+                wc, wp = f"wipe_id IN ({','.join('?' * len(ids))})", list(ids)
+            def w(sql):
+                return db.execute(sql.replace("{w}", wc), wp).fetchall()
+            tot = {sid: (k, pd, d, n) for sid, k, pd, d, n in w(
+                "SELECT sid, SUM(kills), SUM(pdeaths), SUM(deaths), SUM(npc) FROM pstat WHERE {w} GROUP BY sid")}
+            kills_by = {s: v[0] for s, v in tot.items() if v[0]}
+            pdeaths_by = {s: v[1] for s, v in tot.items() if v[1]}
+            deaths_by = {s: v[2] for s, v in tot.items() if v[2]}
+            npc = sum(v[3] for v in tot.values())
+            n_players = db.execute(
+                "SELECT COUNT(*) FROM (SELECT sid FROM player_wipe WHERE " + wc +
+                " UNION SELECT a FROM events WHERE kind='report' AND a IS NOT NULL AND " + sc +
+                " UNION SELECT b FROM events WHERE kind='report' AND b IS NOT NULL AND " + sc + ")",
+                wp + sp + sp).fetchone()[0]
+            time_rows = w("SELECT sid, SUM(secs), COUNT(*) FROM v_sessions WHERE {w} "
+                          "GROUP BY sid ORDER BY 2 DESC, 1 LIMIT 10")
+        else:
             pvp = "kind='kill' AND a IS NOT NULL AND b IS NOT NULL AND a!=b AND {sc}"
             kills_by = dict(q(f"SELECT b, COUNT(*) FROM events WHERE {pvp} GROUP BY b"))
             pdeaths_by = dict(q(f"SELECT a, COUNT(*) FROM events WHERE {pvp} GROUP BY a"))
             deaths_by = dict(q("SELECT a, COUNT(*) FROM events WHERE kind IN ('kill','died') AND a IS NOT NULL "
                                "AND {sc} GROUP BY a"))
             npc = q("SELECT COUNT(*) FROM events WHERE kind='kill' AND a IS NULL AND b IS NOT NULL AND {sc}")[0][0]
-            n_players = self.db.execute(
+            n_players = db.execute(
                 "SELECT COUNT(*) FROM (SELECT a AS s FROM events WHERE a IS NOT NULL AND " + sc +
                 " UNION SELECT b FROM events WHERE b IS NOT NULL AND " + sc + ")", sp + sp).fetchone()[0]
-            time_rows = self.db.execute(
+            time_rows = db.execute(
                 "WITH j AS (SELECT a AS sid, ts, kind, LEAD(ts) OVER (PARTITION BY a ORDER BY ts, id) AS nts, "
                 "LEAD(kind) OVER (PARTITION BY a ORDER BY ts, id) AS nk FROM events "
                 f"WHERE kind IN ('join','disc') AND a IS NOT NULL AND {sc}) "
                 "SELECT sid, SUM(nts-ts), COUNT(*) FROM j WHERE kind='join' AND nk='disc' "
-                "AND nts-ts BETWEEN 0 AND 604800 GROUP BY sid ORDER BY 2 DESC LIMIT 10", sp).fetchall()
-            nm = lambda s: self.names.get(s) or s
-            kd = [(s, nm(s), kills_by[s] / pdeaths_by[s] if pdeaths_by.get(s) else float(kills_by[s]),
-                   kills_by[s], pdeaths_by.get(s, 0)) for s in kills_by if kills_by[s] >= 5]
-            ev = {}
-            for kind, cause, n, last in q("SELECT kind, cause, COUNT(*), MAX(ts) FROM events "
-                                          "WHERE kind IN ('event','startup','bradley') AND {sc} GROUP BY kind, cause"):
-                name = (cause if kind == "event"
-                        else "Перезапуск сервера" if kind == "startup" else "Bradley APC (спавн)")
-                e = ev.setdefault(name, {"count": 0, "last": 0})
-                e["count"] += n
-                e["last"] = max(e["last"], last)
-            rep_tot = q("SELECT cat, COUNT(*) FROM events WHERE kind='report' AND {sc} GROUP BY cat")
-            rep_by = q("SELECT a, COUNT(*), COUNT(DISTINCT b) FROM events WHERE kind='report' AND a IS NOT NULL "
-                       "AND {sc} GROUP BY a ORDER BY 2 DESC LIMIT 10")
-            rep_cat = {}
-            for sid_, cat_, n_ in q("SELECT a, cat, COUNT(*) FROM events WHERE kind='report' AND {sc} "
-                                    "GROUP BY a, cat"):
-                rep_cat.setdefault(sid_, {})[cat_] = n_
-            rep_recent = q("SELECT ts, b, a, cat, cause FROM events WHERE kind='report' AND {sc} "
-                           "ORDER BY ts DESC, id DESC LIMIT 8")
-            ents = [[ts, num] for ts, num in
-                    q("SELECT ts, num FROM events WHERE kind='saved' AND {sc} ORDER BY ts DESC LIMIT 60")]
-            ents.reverse()
-            return {
-                "n_players": n_players,
-                "kills": sum(kills_by.values()),
-                "npc": npc,
-                "deaths": sum(deaths_by.values()),
-                "top_kills": sorted(((s, nm(s), n, pdeaths_by.get(s, 0)) for s, n in kills_by.items()),
-                                    key=lambda r: r[2], reverse=True)[:10],
-                "top_kd": sorted(kd, key=lambda r: r[2], reverse=True)[:10],
-                "top_time": [(s, nm(s), int(t), n) for s, t, n in time_rows],
-                "top_deaths": sorted(((s, nm(s), n) for s, n in deaths_by.items()),
-                                     key=lambda r: r[2], reverse=True)[:10],
-                "events": ev,
-                "ents": ents,
-                "reports": {
-                    "total": sum(n for _c, n in rep_tot),
-                    "types": dict(rep_tot),
-                    "top": [(s_, nm(s_), n_, u_, rep_cat.get(s_, {})) for s_, n_, u_ in rep_by],
-                    "recent": [(ts_, b_, nm(b_), a_, nm(a_), c_, t_) for ts_, b_, a_, c_, t_ in rep_recent],
-                },
-            }
+                "AND nts-ts BETWEEN 0 AND 604800 GROUP BY sid ORDER BY 2 DESC, 1 LIMIT 10", sp).fetchall()
+
+        def nm(s):
+            return names.get(s) or s
+        kd = [(s, nm(s), kills_by[s] / pdeaths_by[s] if pdeaths_by.get(s) else float(kills_by[s]),
+               kills_by[s], pdeaths_by.get(s, 0)) for s in kills_by if kills_by[s] >= 5]
+        ev = {}
+        for kind, cause, n, last in q("SELECT kind, cause, COUNT(*), MAX(ts) FROM events "
+                                      "WHERE kind IN ('event','startup','bradley') AND {sc} GROUP BY kind, cause"):
+            name = (cause if kind == "event"
+                    else "Перезапуск сервера" if kind == "startup" else "Bradley APC (спавн)")
+            e = ev.setdefault(name, {"count": 0, "last": 0})
+            e["count"] += n
+            e["last"] = max(e["last"], last)
+        rep_tot = q("SELECT cat, COUNT(*) FROM events WHERE kind='report' AND {sc} GROUP BY cat")
+        rep_by = q("SELECT a, COUNT(*), COUNT(DISTINCT b) FROM events WHERE kind='report' AND a IS NOT NULL "
+                   "AND {sc} GROUP BY a ORDER BY 2 DESC, 1 LIMIT 10")
+        rep_cat = {}
+        for sid_, cat_, n_ in q("SELECT a, cat, COUNT(*) FROM events WHERE kind='report' AND {sc} "
+                                "GROUP BY a, cat"):
+            rep_cat.setdefault(sid_, {})[cat_] = n_
+        rep_recent = q("SELECT ts, b, a, cat, cause FROM events WHERE kind='report' AND {sc} "
+                       "ORDER BY ts DESC, id DESC LIMIT 8")
+        ents = [[ts, num] for ts, num in
+                q("SELECT ts, num FROM events WHERE kind='saved' AND {sc} ORDER BY ts DESC LIMIT 60")]
+        ents.reverse()
+
+        def top(items, key):
+            return sorted(items, key=lambda r: (-key(r), r[0]))[:10]
+        return {
+            "n_players": n_players,
+            "kills": sum(kills_by.values()),
+            "npc": npc,
+            "deaths": sum(deaths_by.values()),
+            "top_kills": top(((s, nm(s), n, pdeaths_by.get(s, 0)) for s, n in kills_by.items()), lambda r: r[2]),
+            "top_kd": top(kd, lambda r: r[2]),
+            "top_time": [(s, nm(s), int(t), n) for s, t, n in time_rows],
+            "top_deaths": top(((s, nm(s), n) for s, n in deaths_by.items()), lambda r: r[2]),
+            "events": ev,
+            "ents": ents,
+            "reports": {
+                "total": sum(n for _c, n in rep_tot),
+                "types": dict(rep_tot),
+                "top": [(s_, nm(s_), n_, u_, rep_cat.get(s_, {})) for s_, n_, u_ in rep_by],
+                "recent": [(ts_, b_, nm(b_), a_, nm(a_), c_, t_) for ts_, b_, a_, c_, t_ in rep_recent],
+            },
+        }
 
 
 def open_stats_store(cfg=None):

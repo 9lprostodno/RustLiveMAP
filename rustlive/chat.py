@@ -76,7 +76,7 @@ class DayLog:
                     self._set.add(line)
             except OSError:
                 pass
-        self._f = open(path, "a", encoding="utf-8", newline="\n")
+        self._f = open(path, "a", encoding="utf-8", newline="\n")  # noqa: SIM115 — файл держим открытым для дозаписи
         self._day = day
 
     def write(self, ts, line):

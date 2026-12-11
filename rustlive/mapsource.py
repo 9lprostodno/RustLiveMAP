@@ -65,12 +65,13 @@ def map_entries(fs, folder):
     return out
 
 
-def trim_cache(folder, keep=KEEP_CACHED):
-    """Оставляет в кэше только последние карты: каждая весит десятки мегабайт."""
+def trim_cache(folder, keep=KEEP_CACHED, protect=None):
+    """Оставляет в кэше только последние карты: каждая весит десятки мегабайт. protect — файл, который не трогаем."""
     try:
         files = sorted(Path(folder).glob("*.map"), key=lambda p: p.stat().st_mtime, reverse=True)
         for p in files[keep:]:
-            p.unlink()
+            if protect is None or p != Path(protect):
+                p.unlink()
     except OSError:
         pass
 
@@ -101,7 +102,7 @@ def fetch_map(cfg, cache_dir, seed=None, status=lambda s: None, info=None, stric
             tmp = cache / (name + ".part")
             fs.download(fs.join(folder, *e[0].split("/")), str(tmp))
             os.replace(tmp, dst)
-    trim_cache(cache)
+    trim_cache(cache, protect=dst)
     return dst
 
 

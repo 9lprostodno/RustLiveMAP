@@ -19,6 +19,11 @@ from .workers import (
 )
 
 
+
+def _move_if(w, x, y):
+    if w.x() != x or w.y() != y:
+        w.move(x, y)
+
 class StatusMixin:
     """Подключение к серверу, плашки состояния, настройки."""
 
@@ -121,10 +126,12 @@ class StatusMixin:
         self.a_conn.setText("🔌 Подключиться")
 
     def reposition_hud(self):
+        # Зовётся и на каждый шаг прокрутки карты: ничего не делаем, если плашки уже на месте.
         vp = self.view.viewport()
-        self.hud.adjustSize()
-        self.hud.move(max(8, vp.width() - self.hud.width() - 12), 10)
-        self.heat_label.move(12, max(8, vp.height() - self.heat_label.height() - 12))
+        if self.hud.size() != self.hud.sizeHint():
+            self.hud.adjustSize()
+        _move_if(self.hud, max(8, vp.width() - self.hud.width() - 12), 10)
+        _move_if(self.heat_label, 12, max(8, vp.height() - self.heat_label.height() - 12))
 
     def on_server_info(self, info):
         """serverinfo раз в ~12 с: FPS, аптайм, память справа в строке статуса, остальное — в подсказке."""
@@ -142,8 +149,7 @@ class StatusMixin:
         fc = "#ff6b6b" if fps < 30 else "#f0c040" if fps < 60 else "#39d353"
         grown = bool(self._mem_base) and mem > self._mem_base * 1.3 and mem - self._mem_base > 300
         mc = "#ff6b6b" if grown else "#cccccc"
-        mem_line = (f"Память: процесс {fmt_mem(mem_sys)}, куча игры {fmt_mem(mem_gc)}" if mem_sys else
-                    f"Память: куча игры {fmt_mem(mem_gc)} (сервер не отдаёт MemoryUsageSystem)")
+        mem_line = f"Память: {fmt_mem(mem)}" + ("" if mem_sys else " (сервер не отдаёт память процесса, показана память игры)")
         self._info_view = {"fps": fps, "fc": fc, "up": up, "mem": mem, "mc": mc, "mem_line": mem_line,
                            "head": f"{info.get('Hostname') or ''} · версия {info.get('Version', '?')}",
                            "tail": (f"Объектов на карте: {int(info.get('EntityCount') or 0):,}".replace(",", " ") + "\n"

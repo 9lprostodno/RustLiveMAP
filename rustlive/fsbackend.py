@@ -246,9 +246,12 @@ class FtpFs(BaseFs):
     def download(self, remote, local):
         Path(local).parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(local) + ".part")
-        with open(tmp, "wb") as fh:
-            self.ftp.retrbinary("RETR " + remote, fh.write)
-        tmp.replace(local)
+        try:
+            with open(tmp, "wb") as fh:
+                self.ftp.retrbinary("RETR " + remote, fh.write)
+            tmp.replace(local)
+        finally:
+            tmp.unlink(missing_ok=True)                 # оборванная загрузка не оставляет .part
 
     def upload(self, local, remote):
         with open(local, "rb") as fh:
@@ -291,22 +294,28 @@ class SftpFs(BaseFs):
 
         self.client = paramiko.SSHClient()
         self.client.set_missing_host_key_policy(Policy())
-        kw = dict(hostname=host, port=int(port or 22), username=user or None, timeout=timeout,
-                  banner_timeout=timeout, auth_timeout=timeout, allow_agent=False, look_for_keys=False)
+        kw = {"hostname": host, "port": int(port or 22), "username": user or None, "timeout": timeout,
+              "banner_timeout": timeout, "auth_timeout": timeout, "allow_agent": False, "look_for_keys": False}
         if key_file:
             kw["key_filename"] = key_file
             kw["passphrase"] = password or None              # при ключе поле «пароль» — это пароль к ключу
         else:
             kw["password"] = password or None
-        self.client.connect(**kw)
-        self.sftp = self.client.open_sftp()
+        try:
+            self.client.connect(**kw)
+            self.sftp = self.client.open_sftp()
+        except Exception:
+            self.client.close()                              # не оставляем полуоткрытое SSH-соединение
+            raise
 
     def close(self):
-        try:
-            self.sftp.close()
-            self.client.close()
-        except Exception:
-            pass
+        for res in (getattr(self, "sftp", None), self.client):
+            if res is None:
+                continue
+            try:
+                res.close()
+            except Exception:
+                pass
 
     def listdir(self, path):
         return [Entry(a.filename, stat.S_ISDIR(a.st_mode or 0), a.st_size or 0, a.st_mtime or 0)
@@ -322,8 +331,11 @@ class SftpFs(BaseFs):
     def download(self, remote, local):
         Path(local).parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(local) + ".part")
-        self.sftp.get(remote, str(tmp))
-        tmp.replace(local)
+        try:
+            self.sftp.get(remote, str(tmp))
+            tmp.replace(local)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def upload(self, local, remote):
         self.sftp.put(str(local), remote)

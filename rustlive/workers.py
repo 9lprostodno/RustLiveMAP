@@ -655,6 +655,7 @@ class MapRenderWorker(QThread):
         except Exception as e:
             log_error(f"Монументы из .map: {e}")
 
+
 class UpdateWorker(QThread):
     """Один запрос к API обновлений в фоне (сеть — не в потоке интерфейса)."""
     done = Signal(dict)

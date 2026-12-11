@@ -6,6 +6,7 @@ from PySide6.QtGui import QImage
 from pathlib import Path
 
 from .config import (
+    log_error,
     map_output,
     maps_dir,
 )
@@ -51,7 +52,7 @@ def archive_current_map(seed, world, overwrite=False):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(map_output(), dst)
     except OSError as e:
-        print(f"Архив карты: {e}")
+        log_error(f"Архив карты: {e}")
         return None
     return dst
 
@@ -70,7 +71,7 @@ def shrink_archive(path, max_side=ARCHIVE_MAX_SIDE):
         if small.save(str(tmp), "PNG"):
             tmp.replace(path)
     except Exception as e:
-        print(f"Сжатие архива карты: {e}")
+        log_error(f"Сжатие архива карты: {e}")
 
 
 STD_SCALES = (0.25, 0.5, 1, 2, 4)      # сколько пикселей на метр бывает у карты
@@ -130,5 +131,5 @@ def crop_render_margin(path, world, force=False):
             tmp.replace(path)
             return True
     except Exception as e:
-        print(f"Обрезка полей карты: {e}")
+        log_error(f"Обрезка полей карты: {e}")
     return False

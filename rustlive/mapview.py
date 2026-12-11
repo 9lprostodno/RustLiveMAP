@@ -1,7 +1,9 @@
 """Rust Live Map: модуль mapview."""
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QLabel, QWidget
 
 from .gamedata import (
@@ -12,14 +14,69 @@ from .gamedata import (
 from .heat import (
     HEAT_CELL,
     _HEAT_STOPS,
-    heat_color,
     heat_dims,
+    heat_rgba,
 )
 
 
 # ============================================================
 # КАРТА
 # ============================================================
+
+class FrameMeter:
+    """Замер кадров карты, пока её двигают или масштабируют (диагностика плавности -> stalls.log).
+    Кадр: сколько шла перерисовка целиком и сколько из неё — фон (карта + Heatmap, drawBackground).
+    Пауза: время между началами соседних кадров. Если кадры короткие, а паузы длинные — время уходит не на
+    отрисовку, а на что-то ещё в потоке окна."""
+
+    def __init__(self):
+        self._d = self._new()
+        self._last = None
+
+    @staticmethod
+    def _new():
+        return {"paint": [], "bg": [], "gap": [], "moves": 0}
+
+    def frame(self, t0, t1, bg):
+        d = self._d
+        d["paint"].append((t1 - t0) * 1000)
+        d["bg"].append(bg * 1000)
+        if self._last is not None and t0 - self._last < 0.5:
+            d["gap"].append((t0 - self._last) * 1000)
+        self._last = t0
+
+    def move(self):
+        self._d["moves"] += 1
+
+    def idle(self):
+        self._last = None
+
+    def report(self):
+        """Сводка за прошедшее время и сброс; [] — карту не двигали. Вызывается из сторожевого потока."""
+        d, self._d = self._d, self._new()
+        if not d["paint"]:
+            return []
+
+        def st(v):
+            v = sorted(v)
+            if not v:
+                return "—"
+            return f"сред {sum(v) / len(v):.0f} / 90% {v[int(len(v) * 0.9)]:.0f} / макс {v[-1]:.0f} мс"
+        fps = (1000 / (sum(d["gap"]) / len(d["gap"]))) if d["gap"] else 0
+        return [f"  карта при движении: кадров {len(d['paint'])}, ≈{fps:.0f} к/с, событий мыши {d['moves']}",
+                f"    кадр: {st(d['paint'])}; из него фон: {st(d['bg'])}",
+                f"    паузы между кадрами: {st(d['gap'])}"]
+
+
+def cache_item(item):
+    """Значок постоянного размера (ItemIgnoresTransformations) рисуется один раз в картинку, дальше Qt её только
+    переносит. Карта перерисовывается целиком на каждом кадре движения (FullViewportUpdate) — без кэша сотни
+    значков смертей с эмодзи, подписи монументов и домики баз рисовались бы заново каждый кадр."""
+    item.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+    for ch in item.childItems():
+        cache_item(ch)
+    return item
+
 
 class PlayerMarker(QGraphicsEllipseItem):
     R = 7
@@ -146,6 +203,7 @@ class MonumentLabel(QGraphicsItem):
         super().__init__()
         self.text = text
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        self.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)   # paint() на Python — не каждый кадр
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setZValue(3.5)
         self.font = QFont()
@@ -225,6 +283,46 @@ class HeatLegend(QWidget):
         p.end()
 
 
+class MapPixmapItem(QGraphicsPixmapItem):
+    """Держатель картинки карты: её размер (pixmap().rect()) — система координат сцены для всего остального.
+    Сам на сцене не рисуется (невидим): карту и Heatmap рисует MapView.drawBackground в кэшируемый фон,
+    поэтому при перетаскивании Qt дорисовывает только открывшуюся полоску, а не весь экран.
+
+    Уровни детализации (как mipmap в играх): при отдалении берётся заранее уменьшенная вдвое/вчетверо/… копия
+    (строится один раз, при первой надобности) — уменьшать картинку ≈4500×4500 на лету каждый кадр дорого."""
+
+    MIN_LEVEL = 256          # меньше этой ширины уровни не строим
+
+    def __init__(self, pix):
+        super().__init__(pix)
+        self._levels = [pix]   # 0 — оригинал, k — в 2^k раз меньше
+        self.setVisible(False)
+
+    @staticmethod
+    def level_for(scale):
+        """scale — экранных пикселей на пиксель карты -> номер уровня: самый маленький, ещё не мельче экрана."""
+        k = 0
+        while scale * (2 ** (k + 1)) <= 1.0:
+            k += 1
+        return k
+
+    def level(self, k):
+        while len(self._levels) <= k:
+            prev = self._levels[-1]
+            if prev.width() // 2 < self.MIN_LEVEL:
+                break
+            self._levels.append(prev.scaled(prev.width() // 2, prev.height() // 2,
+                                            Qt.AspectRatioMode.IgnoreAspectRatio,
+                                            Qt.TransformationMode.SmoothTransformation))
+        return self._levels[min(k, len(self._levels) - 1)]
+
+    def draw(self, painter, smooth=True):
+        """Рисует карту в координатах сцены (картинка лежит в (0, 0)). Отсечение по видимой области делает painter."""
+        pix = self.level(self.level_for(abs(painter.worldTransform().m11()) or 1.0))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
+        painter.drawPixmap(QRectF(self.pixmap().rect()), pix, QRectF(pix.rect()))
+
+
 class MapView(QGraphicsView):
     resized = Signal()
     player_clicked = Signal(str)
@@ -244,6 +342,25 @@ class MapView(QGraphicsView):
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setBackgroundBrush(QBrush(QColor("#111111")))
         self.setMouseTracking(True)
+        # Карта + Heatmap — это фон (drawBackground), и он кэшируется в экранных координатах: при перетаскивании
+        # Qt сдвигает готовую картинку и дорисовывает только открывшуюся полоску; при зуме — рисует фон один раз.
+        # Поверх фона каждый кадр рисуются только маркеры, подписи и сетка.
+        # FullViewportUpdate: поверх карты лежат полупрозрачные плашки (дочерние виджеты viewport) — при «умной»
+        # прокрутке Qt сдвигал их вместе с картинкой и всё равно перерисовывал всё.
+        self.setCacheMode(QGraphicsView.CacheModeFlag.CacheBackground)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        self.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
+        self._heat_pix = None                     # Heatmap: маленькая картинка (клетка = пиксель) ...
+        self._heat_rect = None                    # ... и прямоугольник в координатах сцены, куда её растянуть
+        self._fast = False                        # идёт движение/зум: фон без сглаживания
+        self._idle = QTimer(self)                 # конец движения/масштабирования -> чистый (сглаженный) кадр
+        self._idle.setSingleShot(True)
+        self._idle.setInterval(160)
+        self._idle.timeout.connect(self._end_fast)
+        self.meter = FrameMeter()                 # диагностика плавности (stalls.log)
+        self._drag = False
+        self._zoom_until = 0.0
+        self._bg_time = 0.0
 
         self.world_size = 3750.0
         self.pix_item = None
@@ -256,7 +373,6 @@ class MapView(QGraphicsView):
         self._monuments = []
         self._marks_key = None
         self._press_pos = None
-        self.heat_item = None
         self.note = None             # подпись поверх карты (например, «карта этого вайпа не сохранена»)
 
     def scrollContentsBy(self, dx, dy):
@@ -291,12 +407,12 @@ class MapView(QGraphicsView):
         self.event_items = []
         self.monument_items = []
         self._marks_key = None
-        self.heat_item = None
+        self._heat_pix = self._heat_rect = None
         self.note = None
-        self.pix_item = QGraphicsPixmapItem(pix)
-        self.pix_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.pix_item = MapPixmapItem(pix)
         self.pix_item.setZValue(0)
         self._scene.addItem(self.pix_item)
+        self._redraw_background()
         r = QRectF(pix.rect())
         self._scene.setSceneRect(r.adjusted(-r.width() / 2, -r.height() / 2, r.width() / 2, r.height() / 2))
         self.rebuild_grid()
@@ -312,33 +428,59 @@ class MapView(QGraphicsView):
         self.monument_items = []
         self._marks_key = None
         self.pix_item = None
-        self.heat_item = None
+        self._heat_pix = self._heat_rect = None
         self.note = None
+        self._redraw_background()
 
     def set_heat(self, levels, world):
         """levels: {(cx, cz): 0..1} или None/пусто — убрать слой. Клетки HEAT_CELL м, юго-запад — начало."""
-        if self.heat_item is not None:
-            self._scene.removeItem(self.heat_item)
-            self.heat_item = None
-        if not levels or not self.pix_item:
+        if not levels or self.pix_item is None:
+            self.set_heat_rgba(None, 0, 0, world)
             return
         gx, gz = heat_dims(world)
-        img = QImage(gx, gz, QImage.Format.Format_ARGB32)
-        img.fill(0)
-        for (cx, cz), t in levels.items():
-            if 0 <= cx < gx and 0 <= cz < gz:
-                r, g, b, a = heat_color(t)
-                img.setPixel(cx, gz - 1 - cz, QColor(r, g, b, a).rgba())
-        pr = self.pix_item.pixmap().rect()
-        w = float(world)
-        item = QGraphicsPixmapItem(QPixmap.fromImage(img))
-        item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
-        item.setTransform(QTransform().scale(HEAT_CELL / w * pr.width(), HEAT_CELL / w * pr.height()))
-        item.setPos(0, -(gz * HEAT_CELL - w) / w * pr.height())
-        item.setZValue(1)
-        item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        self._scene.addItem(item)
-        self.heat_item = item
+        self.set_heat_rgba(heat_rgba(levels, gx, gz), gx, gz, world)
+
+    def set_heat_rgba(self, rgba, gx, gz, world):
+        """Готовая картинка слоя (heat.heat_rgba, считается в фоне) или None — убрать слой.
+        Слой рисуется в фоне вместе с картой (drawBackground): маленькая картинка, растянутая сглаживанием."""
+        self._heat_pix = self._heat_rect = None
+        if rgba and self.pix_item is not None:
+            img = QImage(rgba, gx, gz, gx * 4, QImage.Format.Format_RGBA8888).copy()   # copy: свои байты у Qt
+            pr = self.pix_item.pixmap().rect()
+            w = float(world)
+            sx, sy = HEAT_CELL / w * pr.width(), HEAT_CELL / w * pr.height()
+            self._heat_pix = QPixmap.fromImage(img)
+            self._heat_rect = QRectF(0, -(gz * HEAT_CELL - w) / w * pr.height(), gx * sx, gz * sy)
+        self._redraw_background()
+
+    def _redraw_background(self):
+        self.resetCachedContent()
+        self.viewport().update()
+
+    def paintEvent(self, e):
+        moving = self._drag or time.perf_counter() < self._zoom_until
+        if not moving:
+            self.meter.idle()
+            super().paintEvent(e)
+            return
+        self._bg_time = 0.0
+        t0 = time.perf_counter()
+        super().paintEvent(e)
+        self.meter.frame(t0, time.perf_counter(), self._bg_time)
+
+    def drawBackground(self, painter, rect):
+        t0 = time.perf_counter()
+        painter.fillRect(rect, self.backgroundBrush())
+        if self.pix_item is None:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        self.pix_item.draw(painter, smooth=not self._fast)
+        if self._heat_pix is not None:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(self._heat_rect, self._heat_pix, QRectF(self._heat_pix.rect()))
+        painter.restore()
+        self._bg_time += time.perf_counter() - t0
 
     def set_monuments(self, items):
         """items: [{"n": имя, "x": X, "z": Z}] в мировых координатах; пусто — убрать подписи."""
@@ -350,7 +492,7 @@ class MapView(QGraphicsView):
             if it.scene() is not None:
                 self._scene.removeItem(it)
         self.monument_items = []
-        if not self.pix_item or not self._monuments:
+        if self.pix_item is None or not self._monuments:
             return
         for m in self._monuments:
             lab = MonumentLabel(m["n"])
@@ -359,8 +501,9 @@ class MapView(QGraphicsView):
             self.monument_items.append(lab)
 
     def fit(self):
-        if self.pix_item:
-            self.fitInView(self.pix_item, Qt.AspectRatioMode.KeepAspectRatio)
+        if self.pix_item is not None:
+            self.fitInView(QRectF(self.pix_item.pixmap().rect()), Qt.AspectRatioMode.KeepAspectRatio)
+            self._redraw_background()
 
     def set_world_size(self, size):
         self.world_size = float(size)
@@ -371,7 +514,7 @@ class MapView(QGraphicsView):
         for it in self.grid_items:
             self._scene.removeItem(it)
         self.grid_items = []
-        if not self.pix_item or not self.grid_visible:
+        if self.pix_item is None or not self.grid_visible:
             return
 
         pr = self.pix_item.pixmap().rect()
@@ -396,6 +539,7 @@ class MapView(QGraphicsView):
             t.setBrush(QBrush(QColor("#fff3b0")))
             t.setFont(font)
             t.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            t.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
             t.setZValue(3)
             t.setPos(x, y)
             self._scene.addItem(t)
@@ -415,7 +559,7 @@ class MapView(QGraphicsView):
 
     # ---- координаты ----
     def world_to_scene(self, x, z):
-        if not self.pix_item:
+        if self.pix_item is None:
             return QPointF(0, 0)
         pr = self.pix_item.pixmap().rect()
         w = self.world_size
@@ -428,7 +572,7 @@ class MapView(QGraphicsView):
 
     # ---- игроки ----
     def set_players(self, players, show_names, show_hp, selected):
-        if not self.pix_item:
+        if self.pix_item is None:
             return
         seen = set()
         for p in players:
@@ -438,7 +582,7 @@ class MapView(QGraphicsView):
             seen.add(sid)
             marker = self.markers.get(sid)
             if marker is None:
-                marker = PlayerMarker(sid)
+                marker = cache_item(PlayerMarker(sid))
                 self._scene.addItem(marker)
                 self.markers[sid] = marker
             marker.setPos(self.world_to_scene(p["x"], p["z"]))
@@ -448,7 +592,7 @@ class MapView(QGraphicsView):
                 self._scene.removeItem(self.markers.pop(sid))
 
     def set_bases(self, bases, visible, selected):
-        if not self.pix_item:
+        if self.pix_item is None:
             return
         seen = set()
         if visible:
@@ -457,7 +601,7 @@ class MapView(QGraphicsView):
                 seen.add(eid)
                 marker = self.base_markers.get(eid)
                 if marker is None:
-                    marker = BaseMarker(eid)
+                    marker = cache_item(BaseMarker(eid))
                     self._scene.addItem(marker)
                     self.base_markers[eid] = marker
                 marker.setPos(self.world_to_scene(b["x"], b["z"]))
@@ -467,19 +611,34 @@ class MapView(QGraphicsView):
                 self._scene.removeItem(self.base_markers.pop(eid))
 
     def set_event_marks(self, marks):
-        # marks: [(x, z, глиф, цвет, подсказка, номер события)] — места убийств/смертей выбранного игрока
+        # marks: [(x, z, глиф, цвет, подсказка, номер события)] — места убийств/смертей.
+        # Значки переиспользуются: новая смерть сдвигает номера у всех, но пересоздаётся только новый значок.
         key = tuple(marks)
         if key == self._marks_key:
             return
         self._marks_key = key
-        for it in self.event_items:
-            self._scene.removeItem(it)
-        self.event_items = []
-        if not self.pix_item:
+        if self.pix_item is None:
+            for it in self.event_items:
+                self._scene.removeItem(it)
+            self.event_items = []
             return
-        font = QFont("Arial", 10)
+        old = {}
+        for it in self.event_items:
+            old.setdefault(it.mark_key, []).append(it)
+        font = None
+        items = []
         for x, z, glyph, color, tip, idx in marks:
+            mk = (x, z, glyph, color, tip)
+            same = old.get(mk)
+            if same:
+                badge = same.pop()
+                badge.event_idx = idx
+                items.append(badge)
+                continue
+            if font is None:
+                font = QFont("Arial", 10)
             badge = EventBadge(idx)
+            badge.mark_key = mk
             badge.setBrush(QBrush(QColor(20, 20, 24, 230)))
             badge.setPen(QPen(QColor(color), 2))
             badge.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
@@ -491,8 +650,13 @@ class MapView(QGraphicsView):
             txt.setBrush(QBrush(QColor(color)))
             br = txt.boundingRect()
             txt.setPos(-br.width() / 2, -br.height() / 2)
+            cache_item(badge)
             self._scene.addItem(badge)
-            self.event_items.append(badge)
+            items.append(badge)
+        for rest in old.values():
+            for it in rest:
+                self._scene.removeItem(it)
+        self.event_items = items
 
     def center_on_world(self, x, z):
         self.centerOn(self.world_to_scene(x, z))
@@ -514,21 +678,36 @@ class MapView(QGraphicsView):
             painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, text)
             painter.restore()
 
+    # ---- быстрый режим на время движения ----
+    def _begin_fast(self):
+        self._fast = True
+        self._idle.start()
+
+    def _end_fast(self):
+        if self._fast:
+            self._fast = False
+            self._redraw_background()             # чистый сглаженный кадр
+
     # ---- события мыши ----
     def wheelEvent(self, e):
         dy = e.angleDelta().y()
         if dy == 0:  # горизонтальная прокрутка тачпада — игнорируем
             return
+        self._begin_fast()
+        self._zoom_until = time.perf_counter() + 0.5
         factor = 1.2 if dy > 0 else 1 / 1.2
         cur = self.transform().m11()
         new = max(0.02, min(10.0, cur * factor))
         self.scale(new / cur, new / cur)
+        self.resetCachedContent()                 # масштаб другой — фон рисуется заново
 
     def mousePressEvent(self, e):
         self._press_pos = e.position().toPoint()
+        self._drag = e.button() == Qt.MouseButton.LeftButton
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
+        self._drag = False
         super().mouseReleaseEvent(e)
         if e.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
             pos = e.position().toPoint()
@@ -546,7 +725,9 @@ class MapView(QGraphicsView):
                     self.empty_clicked.emit()      # клик по пустому месту карты — снять выбор
 
     def mouseMoveEvent(self, e):
-        if self.pix_item:
+        if self._drag:
+            self.meter.move()
+        if self.pix_item is not None:
             x, z = self.scene_to_world(self.mapToScene(e.position().toPoint()))
             self.cursor_world.emit(x, z)
         super().mouseMoveEvent(e)

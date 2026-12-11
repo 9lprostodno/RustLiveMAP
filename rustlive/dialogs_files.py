@@ -23,6 +23,7 @@ def fmt_size(n):
         if n < 1024 or u == "ГБ":
             return f"{int(n)} {u}" if u == "Б" else f"{n:.1f} {u}"
         n /= 1024
+    return None
 
 
 def fmt_time(ts):
@@ -279,6 +280,8 @@ class ServerFilesDialog(QDialog):
 
     def run(self, work, done, text="Работаю с сервером…"):
         """work(fs) выполняется в потоке с отдельным подключением; done(результат) — в окне."""
+        if self._busy:
+            return                                   # горячие клавиши (F5, Delete) не должны запускать вторую операцию поверх первой
         cfg = dict(self.cfg)
 
         def job():
@@ -364,10 +367,11 @@ class ServerFilesDialog(QDialog):
             return self.say("Выберите файлы или папки для скачивания.", True)
         dest = QFileDialog.getExistingDirectory(self, "Куда скачать")
         if not dest:
-            return
+            return None
         base = self.cur
         self.run(lambda fs: do_download(fs, base, sel, dest),
                  lambda n: self.say(f"Скачано файлов: {n} → {dest}"), "Скачиваю…")
+        return None
 
     def _confirm_overwrite(self, names):
         have = {e.name for e in self.entries}
@@ -430,19 +434,22 @@ class ServerFilesDialog(QDialog):
             self.run(lambda fs: do_save_text(fs, path, data, new),
                      lambda _r: (self.refresh(), self.say(f"{e.name}: сохранено, прежняя версия — {e.name}.bak")),
                      "Сохраняю на сервер…")
+            return None
 
         self.run(read, opened, "Читаю файл…")
+        return None
 
     def make_dir(self):
         name, ok = QInputDialog.getText(self, "Новая папка", "Имя папки:")
         if not ok:
-            return
+            return None
         if not valid_name(name):
             return self.say("Некорректное имя папки.", True)
         if any(e.name == name.strip() for e in self.entries):
             return self.say("Такое имя уже есть.", True)
         p = self.pf.join(self.cur, name.strip())
         self.run(lambda fs: fs.mkdir(p), lambda _r: self.refresh(), "Создаю папку…")
+        return None
 
     def rename(self):
         sel = self.selected()
@@ -451,13 +458,14 @@ class ServerFilesDialog(QDialog):
         old = sel[0].name
         name, ok = QInputDialog.getText(self, "Переименовать", "Новое имя:", QLineEdit.EchoMode.Normal, old)
         if not ok or name.strip() == old:
-            return
+            return None
         if not valid_name(name):
             return self.say("Некорректное имя.", True)
         if any(e.name == name.strip() for e in self.entries):
             return self.say("Такое имя уже есть.", True)
         a, b = self.pf.join(self.cur, old), self.pf.join(self.cur, name.strip())
         self.run(lambda fs: fs.rename(a, b), lambda _r: self.refresh(), "Переименовываю…")
+        return None
 
     def delete(self):
         sel = self.selected()
@@ -474,6 +482,7 @@ class ServerFilesDialog(QDialog):
         box.setDefaultButton(no)
         box.exec()
         if box.clickedButton() is not yes:
-            return
+            return None
         base = self.cur
         self.run(lambda fs: do_delete(fs, base, sel), self._after_change("Удалено элементов: {}"), "Удаляю…")
+        return None

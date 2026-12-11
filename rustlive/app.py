@@ -99,12 +99,18 @@ def main():
     app.setWindowIcon(icon)
     app._styler = WindowStyler(icon)       # иконка и тёмный заголовок для всех окон
     app.installEventFilter(app._styler)
-    apply_dark_theme(app, load_config().get("theme", "modern"))
-    from . import autostart
     cfg = load_config()
+    apply_dark_theme(app, cfg.get("theme", "modern"))
+    from . import autostart
     autostart.resync(bool(cfg.get("autostart")))
     app.setQuitOnLastWindowClosed(False)    # окно прячется в трей; выход — только через finish_exit
     win = MainWindow()
+    if cfg.get("stall_log", True):          # диагностика подвисаний окна -> stalls.log
+        from .stallwatch import StallWatch
+        app._stall = StallWatch(app)
+        app._stall.add_reporter(win.view.meter.report)     # кадры карты при движении
+        app._stall.start()
+        app.aboutToQuit.connect(app._stall.stop)
     inst = instance.InstanceServer(parent=app)
     inst.show_requested.connect(win.show_from_tray)
     app._instance = inst

@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
 
+from .config import log_error
 from .dialogs_teams import TeamDialog
 from .gamedata import team_color
 
@@ -53,7 +54,7 @@ class TeamsMixin:
         try:
             self.log_store.team_snapshot(info["ts"], info)
         except Exception as e:
-            print(f"Команды: {e}")
+            log_error(f"Команды: {e}")
             return
         self.refresh_teams()
 

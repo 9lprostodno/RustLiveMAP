@@ -96,10 +96,13 @@ class MonumentsMixin:
             return
         from .dialogs_files import ServerFilesDialog
         win = getattr(self, "files_win", None)
-        if win is not None and win.isVisible():           # уже открыто — просто вернуть на передний план
-            win.raise_()
-            win.activateWindow()
-            return
+        try:
+            if win is not None and win.isVisible():       # уже открыто — просто вернуть на передний план
+                win.raise_()
+                win.activateWindow()
+                return
+        except RuntimeError:                              # закрытое окно удалено (WA_DeleteOnClose)
+            pass
         win = ServerFilesDialog(self.cfg, None, save=lambda: save_config(self.cfg))   # отдельное окно, без привязки к главному
         win.setModal(False)
         win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)

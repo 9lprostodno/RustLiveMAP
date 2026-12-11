@@ -55,7 +55,11 @@ class PlayersMixin:
         self.update_online_label()
         self.tabs.setTabText(0, f"Игроки ({online})")
         if self.cfg.get("heat_enabled", True) and online_list:
-            self.log_store.heat_sample(time.time(), online_list, self.cfg["world_size"])
+            if self.log_store.heat_sample(time.time(), online_list, self.cfg["world_size"]) and self.heat_live():
+                # Heatmap передвижений на экране: новые позиции — сразу в базу и на карту (раз в HEAT_INTERVAL),
+                # не дожидаясь таймера статистики, иначе след отстаёт от игрока на 10–25 с
+                self.log_store.heat_flush(True)
+                self.refresh_heat()
         self.refresh_markers()
         self.refresh_table()
         self.refresh_all_table()
@@ -393,7 +397,7 @@ class PlayersMixin:
     def update_event_marks(self):
         marks = []
         shown = self.archive_wipe is not None or not self.map_stale
-        if self.a_marks.isChecked() and shown and self.view.pix_item:
+        if self.a_marks.isChecked() and shown and self.view.pix_item is not None:
             sid = self.selected if self.selected_base is None else None
             if sid:
                 marks = self._player_marks(sid)

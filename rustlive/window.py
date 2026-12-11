@@ -63,6 +63,7 @@ from .window_status import (
 
 class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
     wipe_changed = Signal(int, str, int)   # из потока консоли -> в UI
+    db_ready = Signal(str)                 # фоновое чтение статистики готово ("summary" | "all") -> в UI
 
     def __init__(self):
         super().__init__()
@@ -84,8 +85,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
         self._all_sig = None
         self._chat_status_last = ""
         self.log_store = open_stats_store(self.cfg)
-        self.log_store.wipe_cb = lambda wid, seed, world: self.wipe_changed.emit(int(wid), str(seed), int(world or 0))
+        self.attach_store()
         self.wipe_changed.connect(self.on_new_wipe)
+        self.db_ready.connect(self.on_db_ready)
         self.map_stale = False
         self._map_prompted = False
         self._host_warned = False
@@ -101,7 +103,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
         self.archive_wipe = None     # вайп, чья архивная карта сейчас на экране (None — текущий, «живая» карта)
         self._arch_seed = None
         self._arch_prev = None
-        self._heat_sig = None
+        self._heat_sig = None          # слой Heatmap на экране посчитан для этой подписи
+        self._heat_want = None         # ... а в фоне считается для этой (последний запрос)
+        self._heat_result = None       # готовый результат из фона (window_heat.apply_heat_result)
         self._all_marks_sig = None
         self._all_marks_cache = []
         self._all_owners = {}
@@ -145,13 +149,29 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
         self.stats_timer.start(5000)
         QTimer.singleShot(2500, self.check_long_wipes)
 
+    def attach_store(self):
+        """Колбэки базы статистики (вызываются из фоновых потоков) -> сигналы в UI-поток."""
+        self.log_store.wipe_cb = lambda wid, seed, world: self.wipe_changed.emit(int(wid), str(seed), int(world or 0))
+        self.log_store.ready_cb = self.db_ready.emit
+
+    def on_db_ready(self, what):
+        if what == "heat":
+            self.apply_heat_result()
+        elif what == "summary" and self.tabs.currentWidget() is self.server_view:
+            self.refresh_server_tab()
+        elif what == "all" and self.tabs.currentWidget() is self.all_tab:
+            self.refresh_all_table()
+
     def closeEvent(self, e):
         if self.handle_close(e):
             return
         self.save_layout()
         self.return_map()
         if self.files_win is not None:
-            self.files_win.close()
+            try:
+                self.files_win.close()
+            except RuntimeError:                    # окно уже закрыто и удалено
+                pass
         if self.charts_win is not None:
             try:
                 self.charts_win.close()
@@ -167,6 +187,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
                 self.tasks_win.close()
             except RuntimeError:
                 pass
+        if getattr(self, "_ls_worker", None) is not None:          # идёт обновление сервера — прерываем
+            self._ls_worker.stop()
+            self._ls_worker.wait(5000)
         self.stop_rcon()
         self.stop_update()
         for d in list(self.team_dialogs.values()):
