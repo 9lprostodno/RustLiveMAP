@@ -4,7 +4,7 @@ import sys, os, random, tempfile, datetime, sqlite3, glob, time, threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/stubs")
 sys.path.insert(0, sys.argv[1])
 from pathlib import Path
-from rustlive.stats import StatsDB, Replay, rotate_backups
+from rustlive.stats import StatsDB, Replay
 from rustlive.heat import HEAT_CELL_CAP, day_int
 
 rnd = random.Random(11)
@@ -201,7 +201,6 @@ assert HEAT_LIVE_FLUSH < HEAT_FLUSH
 w = h.current_wipe()["id"]
 # путь между замерами: быстрый игрок не оставляет дыр, телепорт не рисует линию
 from rustlive.heat import heat_path, heat_cell, HEAT_INTERVAL
-import math as _m
 for (x0, z0, x1, z1) in ((0, 0, 200, 0), (-300, -40, 120, 260), (500, 500, 380, 310), (10, 10, 12, 11), (0, 0, 75, 75)):
     pth = heat_path(x0, z0, x1, z1, 3000)
     c0 = heat_cell(x0, z0, 3000)

@@ -1,4 +1,4 @@
-import sys, os, io, zipfile, tempfile, time, json
+import sys, os, io, zipfile, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/stubs"); sys.path.insert(0, sys.argv[1])
 from pathlib import Path
 from rustlive import steamsetup as SS, autostart as AS

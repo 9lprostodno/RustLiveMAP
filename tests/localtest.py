@@ -1,4 +1,4 @@
-import sys, os, time, tempfile, stat, json
+import sys, os, time, tempfile, stat
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/stubs"); sys.path.insert(0, sys.argv[1])
 from pathlib import Path
 from rustlive import serverparams as S, logtail as L, localserver as LS
