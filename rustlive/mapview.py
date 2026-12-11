@@ -239,20 +239,34 @@ class HudChip(QLabel):
 class HeatLegend(QWidget):
     """Легенда Heatmap в углу карты: подпись режима и шкала «мало → много». Появляется, когда есть что показать."""
     MAX_TEXT = 460
+    MIN_W = 150
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._text = ""
+        self._room = 10 ** 6                      # сколько места на карте (узкое окно — легенда уже, текст с «…»)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setFixedHeight(54)
         self.hide()
 
     def setText(self, t):
         self._text = str(t).strip()
-        fm = QFontMetrics(self.font())
-        self.setFixedWidth(max(200, min(self.MAX_TEXT, fm.horizontalAdvance(self._text)) + 26))
+        self._apply_width()
         self.setVisible(bool(self._text))
         self.update()
+
+    def set_room(self, w):
+        """Ширина, которую легенда может занять (зовётся при изменении размера карты)."""
+        if w != self._room:
+            self._room = w
+            self._apply_width()
+
+    def _apply_width(self):
+        fm = QFontMetrics(self.font())
+        want = max(200, min(self.MAX_TEXT, fm.horizontalAdvance(self._text)) + 26)
+        w = max(self.MIN_W, min(want, self._room))
+        if w != self.width():
+            self.setFixedWidth(w)
 
     def text(self):
         return self._text
@@ -317,8 +331,12 @@ class MapPixmapItem(QGraphicsPixmapItem):
         return self._levels[min(k, len(self._levels) - 1)]
 
     def draw(self, painter, smooth=True):
-        """Рисует карту в координатах сцены (картинка лежит в (0, 0)). Отсечение по видимой области делает painter."""
-        pix = self.level(self.level_for(abs(painter.worldTransform().m11()) or 1.0))
+        """Рисует карту в координатах сцены (картинка лежит в (0, 0)). Отсечение по видимой области делает painter.
+        Уровень детализации — по физическим пикселям экрана (deviceTransform учитывает масштаб Windows 125–200 %):
+        по логическим на экране 200 % карта бралась вдвое мельче нужного и выглядела размытой."""
+        dt = painter.deviceTransform()
+        scale = abs(dt.m11()) if dt is not None else 0.0
+        pix = self.level(self.level_for(scale or abs(painter.worldTransform().m11()) or 1.0))
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
         painter.drawPixmap(QRectF(self.pixmap().rect()), pix, QRectF(pix.rect()))
 
@@ -336,6 +354,9 @@ class MapView(QGraphicsView):
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        # карта двигается мышью; полосы прокрутки видны всегда (сцена вдвое больше карты) и только отнимают место
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -361,6 +382,9 @@ class MapView(QGraphicsView):
         self._drag = False
         self._zoom_until = 0.0
         self._bg_time = 0.0
+        self._fitted = False                      # карта вписана в окно и пользователь её не двигал/не масштабировал:
+                                                  # при изменении размера окна она вписывается заново
+        self._dpr = None                          # масштаб экрана, с которым нарисован кэш фона
 
         self.world_size = 3750.0
         self.pix_item = None
@@ -382,7 +406,24 @@ class MapView(QGraphicsView):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if self._fitted:
+            self._refit()              # окно развернули, панель скрыли, карту вынесли на другой монитор — карта целиком
         self.resized.emit()            # плашки поверх карты переставляются в углы
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._fitted:
+            self._refit()              # карта загружена до показа окна: вписываем по настоящему размеру
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
+                       Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Home, Qt.Key.Key_End):
+            self._fitted = False       # пользователь сам двигает карту клавишами
+        super().keyPressEvent(e)
+
+    def _refit(self):
+        if self.pix_item is not None and self.viewport().width() > 1 and self.viewport().height() > 1:
+            self.fitInView(QRectF(self.pix_item.pixmap().rect()), Qt.AspectRatioMode.KeepAspectRatio)
 
     # ---- карта ----
     def load_map(self, path):
@@ -457,7 +498,23 @@ class MapView(QGraphicsView):
         self.resetCachedContent()
         self.viewport().update()
 
+    def _check_dpr(self):
+        """Окно переехало на монитор с другим масштабом (100 % <-> 150 %): кэш фона и значков нарисован под старый
+        масштаб и выглядел бы размытым — рисуем заново."""
+        dpr = self.viewport().devicePixelRatioF()
+        if dpr == self._dpr:
+            return
+        first, self._dpr = self._dpr is None, dpr
+        if first:
+            return
+        self.resetCachedContent()
+        for it in self._scene.items():
+            if it.cacheMode() == QGraphicsItem.CacheMode.DeviceCoordinateCache:
+                it.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+                it.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+
     def paintEvent(self, e):
+        self._check_dpr()
         moving = self._drag or time.perf_counter() < self._zoom_until
         if not moving:
             self.meter.idle()
@@ -502,7 +559,8 @@ class MapView(QGraphicsView):
 
     def fit(self):
         if self.pix_item is not None:
-            self.fitInView(QRectF(self.pix_item.pixmap().rect()), Qt.AspectRatioMode.KeepAspectRatio)
+            self._fitted = True
+            self._refit()
             self._redraw_background()
 
     def set_world_size(self, size):
@@ -659,10 +717,11 @@ class MapView(QGraphicsView):
         self.event_items = items
 
     def center_on_world(self, x, z):
+        self._fitted = False
         self.centerOn(self.world_to_scene(x, z))
 
     EMPTY_TEXT = ("Карта не загружена\n\n"
-                  "Нажмите «🗺 Карта» → «Получить с сервера»\n"
+                  "Нажмите «🗺 Карта» → «Обновить карту»\n"
                   "или загрузите файл .map / png")
 
     def drawForeground(self, painter, rect):
@@ -675,7 +734,9 @@ class MapView(QGraphicsView):
             f = painter.font()
             f.setPointSize(13)
             painter.setFont(f)
-            painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, text)
+            # с переносом по словам: в узком окне текст не обрезается по краям
+            painter.drawText(self.viewport().rect().adjusted(16, 16, -16, -16),
+                             int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap), text)
             painter.restore()
 
     # ---- быстрый режим на время движения ----
@@ -694,6 +755,7 @@ class MapView(QGraphicsView):
         if dy == 0:  # горизонтальная прокрутка тачпада — игнорируем
             return
         self._begin_fast()
+        self._fitted = False
         self._zoom_until = time.perf_counter() + 0.5
         factor = 1.2 if dy > 0 else 1 / 1.2
         cur = self.transform().m11()
@@ -727,6 +789,9 @@ class MapView(QGraphicsView):
     def mouseMoveEvent(self, e):
         if self._drag:
             self.meter.move()
+            if self._fitted and self._press_pos is not None and \
+                    (e.position().toPoint() - self._press_pos).manhattanLength() >= 5:
+                self._fitted = False           # карту потащили — дальше не вписываем её сами
         if self.pix_item is not None:
             x, z = self.scene_to_world(self.mapToScene(e.position().toPoint()))
             self.cursor_world.emit(x, z)

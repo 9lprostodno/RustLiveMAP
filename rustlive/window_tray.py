@@ -1,5 +1,6 @@
 """Rust Live Map: значок в трее, закрытие окна и выход с вопросом про сервер."""
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -45,7 +46,12 @@ class TrayMixin:
         return self.tray is not None and bool(self.cfg.get("tray_on_close", True))
 
     def show_from_tray(self):
-        self.showNormal()
+        # showNormal() раньше сбрасывал «развёрнуто на весь экран»: окно, спрятанное в трей развёрнутым,
+        # возвращалось маленьким. Снимаем только «свёрнуто», остальное состояние окна сохраняется.
+        st = self.windowState()
+        if st & Qt.WindowState.WindowMinimized:
+            self.setWindowState(st & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 

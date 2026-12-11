@@ -35,6 +35,14 @@ class _Any(metaclass=_Meta):
         return self
 
     __ror__ = __and__ = __rand__ = __or__
+    # арифметика с размерами (ширина окна минус поля и т. п.) — тоже «что угодно»
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = __or__
+    __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = __or__
+
+    def __neg__(self):
+        return self
+
+    __invert__ = __neg__
 
     def __iter__(self):
         return iter(())

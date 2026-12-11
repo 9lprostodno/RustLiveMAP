@@ -22,7 +22,7 @@ class HeatMixin:
     # ---- Heatmap ----
     def _heat_btn_text(self):
         names = {"off": "🔥 Heatmap", "move": "🔥 Heatmap: движение", "pvp": "🔥 Heatmap: PvP"}
-        self.heat_btn.setText(names.get(self.cfg.get("heat_mode", "off"), "🔥 Heatmap"))
+        self._tb_set_text(self.heat_btn, names.get(self.cfg.get("heat_mode", "off"), "🔥 Heatmap"))   # в узком окне — «🔥»
 
     def set_heat_mode(self, mode):
         self.cfg["heat_mode"] = mode

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from .gamedata import team_color
+from .uifit import fit_window
 
 
 class TeamDialog(QDialog):
@@ -20,7 +21,7 @@ class TeamDialog(QDialog):
         self.win, self.team, self.wipe_id = win, int(team), wipe_id
         self.color = team_color(self.team)
         self.setWindowTitle(f"Команда {self.team}")
-        self.resize(900, 520)
+        fit_window(self, 900, 520)
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 

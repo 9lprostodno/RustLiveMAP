@@ -11,6 +11,7 @@ from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout
 
 from .fsbackend import BaseFs, LocalFs, make_backend, proto_of
+from .uifit import fit_window
 
 MAX_EDIT_BYTES = 2 * 1024 * 1024      # файлы больше этого в редакторе не открываем
 
@@ -156,7 +157,7 @@ class TextEditDialog(QDialog):
     def __init__(self, title, text, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(900, 640)
+        fit_window(self, 900, 640)
         self.edit = QPlainTextEdit()
         f = QFont("Consolas")
         f.setStyleHint(QFont.StyleHint.Monospace)
@@ -190,7 +191,7 @@ class ServerFilesDialog(QDialog):
         self.cfg = cfg
         self.save = save
         self.setWindowTitle("Файлы сервера")
-        self.resize(960, 600)
+        fit_window(self, 960, 600)
         proto = proto_of(cfg)
         self.pf = LocalFs() if proto in ("local", "smb") else BaseFs()           # только разбор путей, без подключения
         self.root = (cfg.get("srv_root") or cfg.get("srv_dir") or "").strip()

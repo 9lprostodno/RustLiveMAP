@@ -1,7 +1,7 @@
 """Rust Live Map: модуль window_status."""
 
 import time
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import QBoxLayout, QDialog, QMessageBox
 
 from .config import (
     save_config,
@@ -37,8 +37,11 @@ class StatusMixin:
     def open_settings(self, ask_folder=False, mode=None):
         """True, если настройки приняты. mode — шаг мастера первого запуска (см. window_firstrun)."""
         dlg = SettingsDialog(self.cfg, self, ask_folder, mode)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        if accepted:
             dlg.apply(self.cfg)
+        dlg.deleteLater()            # иначе каждое открытие оставляло скрытое окно настроек в памяти
+        if accepted:
             save_config(self.cfg)
             self.apply_autostart()
             self.view.set_world_size(self.cfg["world_size"])
@@ -128,9 +131,19 @@ class StatusMixin:
     def reposition_hud(self):
         # Зовётся и на каждый шаг прокрутки карты: ничего не делаем, если плашки уже на месте.
         vp = self.view.viewport()
+        lay = self.hud.layout()
+        chips = [c for c in (self.count_label, self.info_label, self.upd_label) if not c.isHidden()]
+        row = sum(c.sizeHint().width() for c in chips) + lay.spacing() * max(0, len(chips) - 1)
+        D = QBoxLayout.Direction
+        want = D.LeftToRight if row <= vp.width() - 24 else D.TopToBottom    # узкая карта — плашки столбиком
+        if lay.direction() != want:
+            lay.setDirection(want)
+            lay.activate()
         if self.hud.size() != self.hud.sizeHint():
             self.hud.adjustSize()
         _move_if(self.hud, max(8, vp.width() - self.hud.width() - 12), 10)
+        fs = getattr(self, "fs_btn", None)                 # легенда Heatmap не залезает под кнопку «⛶»
+        self.heat_label.set_room(vp.width() - 12 - ((fs.width() + 20) if fs is not None else 12))
         _move_if(self.heat_label, 12, max(8, vp.height() - self.heat_label.height() - 12))
 
     def on_server_info(self, info):

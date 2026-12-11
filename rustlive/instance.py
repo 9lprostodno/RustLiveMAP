@@ -1,9 +1,23 @@
 """Один экземпляр программы: второй запуск будит первый и завершается."""
 
+import getpass
+import re
+
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
-NAME = "RustLiveMap-single-instance"
+
+def _user_tag():
+    try:
+        user = getpass.getuser()
+    except Exception:
+        return ""
+    return "-" + re.sub(r"[^A-Za-z0-9_.-]", "_", user)[:40]
+
+
+# Своё имя у каждого пользователя Windows: именованные каналы общие для всех сеансов, и на сервере, куда заходят
+# по RDP под разными учётками, программа второго пользователя молча закрывалась, «будя» чужую копию.
+NAME = "RustLiveMap-single-instance" + _user_tag()
 
 
 def notify_running(name=NAME, timeout=300):

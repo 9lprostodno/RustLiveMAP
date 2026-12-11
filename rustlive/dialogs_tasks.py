@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from .tasks import KINDS, fmt_ts, new_task, next_run, split_cmds, when_text
+from .uifit import fit_window
 
 
 class TaskEditDialog(QDialog):
@@ -145,7 +146,7 @@ class TasksDialog(QDialog):
         super().__init__(None)
         self.win = win
         self.setWindowTitle("Задания")
-        self.resize(820, 380)
+        fit_window(self, 820, 380)
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.table = QTableWidget(0, 5)
