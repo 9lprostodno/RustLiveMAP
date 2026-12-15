@@ -18,7 +18,7 @@ from .teams import TEAMS_SQL, TeamsStore
 from .events import (
     BACKUPS_KEEP,
     DB_SCHEMA,
-    RE_SEED,
+    parse_seed_line,
     is_private_ip,
     new_player,
     parse_line,
@@ -943,11 +943,10 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         return out
 
     def _ingest(self, ts, msg, uniq, live):
-        if "proceduralmap." in msg:
-            m = RE_SEED.search(msg)
-            if m:
-                self.note_seed(ts, m.group(2), int(m.group(1)), live=live)
-                return
+        seed = parse_seed_line(msg)          # только системная строка сервера целиком, не подстрока где угодно
+        if seed:
+            self.note_seed(ts, seed[1], seed[0], live=live)
+            return
         ev = parse_line(msg)
         if ev is None:
             return

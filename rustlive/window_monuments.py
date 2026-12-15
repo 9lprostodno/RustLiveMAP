@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMessageBox
 
+from . import icons
 from .config import (
     map_output,
     maps_dir,
@@ -39,7 +40,7 @@ class MonumentsMixin:
         self._upgrade_pending = False
         self._map_retries = 0
         self._upgrades = 0
-        self.a_monuments = QAction("🏷 Подписи монументов", self, checkable=True)
+        self.a_monuments = icons.apply(QAction("🏷 Подписи монументов", self, checkable=True))
         self.a_monuments.setChecked(bool(self.cfg.get("show_monuments")))
         self.a_monuments.setToolTip("Названия монументов на карте (берутся из файла .map)")
         self.a_monuments.triggered.connect(self.toggle_monuments)
@@ -112,10 +113,10 @@ class MonumentsMixin:
     def _map_menu_texts(self):
         """Пункт «Обновить карту» подсказывает, откуда она возьмётся: из папки сервера или командой сервера."""
         if self.map_source_set():
-            self.a_map_update.setText("🗺 Обновить карту (из папки сервера)")
+            icons.set_text(self.a_map_update, "🗺 Обновить карту (из папки сервера)")
             self.a_map_update.setToolTip("Берёт свежий .map из папки сервера и рисует карту сама")
         else:
-            self.a_map_update.setText("🗺 Обновить карту (файл .map или PNG)…")
+            icons.set_text(self.a_map_update, "🗺 Обновить карту (файл .map или PNG)…")
             self.a_map_update.setToolTip("Папка сервера не указана: можно выбрать .map или готовый PNG с этого компьютера. "
                                          "Укажите папку в «Настройках» — карта будет грузиться сама")
 
@@ -153,9 +154,10 @@ class MonumentsMixin:
         w.start()
 
     def on_source_map(self, path):
-        if self.src_worker and self.src_worker.profile_id != self.cfg.get("active_profile"):
+        if self._src_is_stale():
             self.busy.hide()
-            return                                    # пока ждали, переключили сервер
+            QTimer.singleShot(500, self.auto_load_map)  # пока ждали, переключили сервер: берём карту нового (поток уже вышел)
+            return
         info = parse_map_name(Path(path).name)
         if info:
             self.cfg["world_size"] = info[0]
@@ -172,13 +174,20 @@ class MonumentsMixin:
             return
         self.map_label.setText("Рисую карту из .map…")
         self._from_folder = True
-        self.render_worker = MapRenderWorker(path, info[1] if info else None)
+        self.render_worker = MapRenderWorker(path, info[1] if info else None, profile_id=self.cfg.get("active_profile"))
         self.render_worker.finished_ok.connect(self.on_render_done)
         self.render_worker.failed.connect(self.on_render_failed)
         self.render_worker.start()
 
+    def _src_is_stale(self):
+        """Карту из папки брали для другого сервера (пока ждали, переключили профиль)."""
+        w = self.src_worker
+        return bool(w) and getattr(w, "profile_id", None) != self.cfg.get("active_profile")
+
     def remember_hostkey(self, fp):
         """Первое подключение по SSH: запоминаем отпечаток ключа сервера; дальше он сверяется."""
+        if self._src_is_stale():
+            return                                    # ключ прежнего сервера новому профилю не записываем
         if fp and not self.cfg.get("ssh_hostkey"):
             self.cfg["ssh_hostkey"] = fp
             save_config(self.cfg)
@@ -186,6 +195,9 @@ class MonumentsMixin:
     def on_source_not_ready(self, msg):
         """В папке сервера ещё нет карты нового вайпа (у неё может быть другой размер, старую не подсовываем)."""
         self.busy.hide()
+        if self._src_is_stale():
+            QTimer.singleShot(500, self.auto_load_map)
+            return
         if self.cfg.get("rcon_password"):
             self.map_label.setText("Карты нового вайпа в папке ещё нет — беру карту командой сервера…")
             self.fetch_map_via_rcon()
@@ -195,6 +207,9 @@ class MonumentsMixin:
 
     def on_source_failed(self, err):
         self.busy.hide()
+        if self._src_is_stale():
+            QTimer.singleShot(500, self.auto_load_map)
+            return
         if self.cfg.get("rcon_password"):                 # запасной путь — команда сервера, без вопросов
             self.map_label.setText(f"Папка сервера недоступна ({err}) — беру карту командой сервера…")
             self.fetch_map_via_rcon()

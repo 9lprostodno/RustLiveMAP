@@ -1,5 +1,7 @@
 """Rust Live Map: модуль window."""
 
+import time
+
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import QApplication, QMainWindow
 
@@ -56,12 +58,15 @@ from .window_tray import TrayMixin
 from .window_teams import (
     TeamsMixin,
 )
+from .window_moderation import ModerationMixin
 from .window_status import (
     StatusMixin,
 )
+from . import threads
+from .threads import Graveyard
 
 
-class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
+class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
     wipe_changed = Signal(int, str, int)   # из потока консоли -> в UI
     db_ready = Signal(str)                 # фоновое чтение статистики готово ("summary" | "all") -> в UI
 
@@ -75,6 +80,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
         self.bases = []
         self.selected_base = None
         self.rcon = None
+        self._graveyard = Graveyard(self)     # остановленные потоки живут здесь, пока не закончатся сами
+        self._console_up = False              # консоль сервера подключена (см. StatusMixin.console_ready)
+        self._players_stale = False           # сервер не ответил на запрос игроков — список прежний
         self.bases_worker = None
         self.teams_worker = None
         self.team_dialogs = {}
@@ -174,50 +182,54 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ProfilesMixin, 
         elif what == "all" and self.tabs.currentWidget() is self.all_tab:
             self.refresh_all_table()
 
+    EXIT_WAIT = 8.0          # сек: столько после закрытия окна ждём, пока потоки остановятся сами
+
     def closeEvent(self, e):
         if self.handle_close(e):
             return
+        if getattr(self, "_exit_started", False):         # повторное закрытие, пока ждём потоки
+            e.accept()
+            return
+        self._exit_started = True
         self.save_layout()
         self.return_map()
-        if self.files_win is not None:
-            try:
-                self.files_win.close()
-            except RuntimeError:                    # окно уже закрыто и удалено
-                pass
-        if self.charts_win is not None:
-            try:
-                self.charts_win.close()
-            except RuntimeError:
-                pass
-        if self.console_win is not None:
-            try:
-                self.console_win.close()
-            except RuntimeError:
-                pass
-        if self.tasks_win is not None:
-            try:
-                self.tasks_win.close()
-            except RuntimeError:
-                pass
+        for attr in ("files_win", "charts_win", "console_win", "tasks_win"):
+            win = getattr(self, attr, None)
+            if win is not None:
+                try:
+                    win.close()
+                except RuntimeError:                    # окно уже закрыто и удалено
+                    pass
+        for t in (self.stats_timer, self.task_timer, self.ls_timer):    # во время выхода ничего не запускаем
+            t.stop()
         if getattr(self, "_ls_worker", None) is not None:          # идёт обновление сервера — прерываем
             self._ls_worker.stop()
-            self._ls_worker.wait(5000)
         self.stop_rcon()
+        if self.fetch_worker and self.fetch_worker.isRunning():
+            self.fetch_worker.stop()
         self.stop_update()
         for d in list(self.team_dialogs.values()):
             try:
                 d.close()
             except RuntimeError:
                 pass
-        for wk in list(self._search_workers):
-            wk.wait(2000)
-        self.log_store.close()
-        if self.render_worker and self.render_worker.isRunning():
-            self.render_worker.wait(3000)
-        if self.src_worker and self.src_worker.isRunning():
-            self.src_worker.wait(3000)
-        if self.fetch_worker and self.fetch_worker.isRunning():
-            self.fetch_worker.stop()
-            self.fetch_worker.wait(3000)
+        if self.tray is not None:
+            self.tray.hide()
         super().closeEvent(e)
+        self.hide()
+        # Потоки получили stop(). Обычно все выходят за доли секунды; зависшее подключение к серверу или рендер
+        # карты — дольше. Окно уже скрыто, программа ждёт их до EXIT_WAIT секунд и только потом выходит.
+        # Если поток так и не остановился, app.main завершает процесс без аварии (см. threads.alive).
+        self._exit_deadline = time.time() + self.EXIT_WAIT
+        self._exit_when_idle()
+
+    def _exit_when_idle(self):
+        if threads.alive() and time.time() < self._exit_deadline:
+            QTimer.singleShot(100, self._exit_when_idle)
+            return
+        self._graveyard.reap()
+        try:
+            self.log_store.close()                      # после потока консоли: он пишет в эту базу
+        except Exception as ex:
+            print(f"Закрытие базы статистики: {ex}")
         QApplication.quit()

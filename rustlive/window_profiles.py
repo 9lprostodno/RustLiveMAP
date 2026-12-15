@@ -6,6 +6,7 @@ import time
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
 
+from . import icons
 from .config import (
     ARCHIVE_DIR,
     load_profile,
@@ -73,7 +74,21 @@ class ProfilesMixin:
         if pid and pid != self.cfg.get("active_profile"):
             self.switch_profile(pid)
 
+    def close_profile_windows(self):
+        """Окна, привязанные к серверу (файлы, консоль, задания, графики), при смене сервера закрываются:
+        иначе они продолжали бы работать с прежним сервером или с его закрытой базой статистики."""
+        for attr in ("files_win", "console_win", "tasks_win", "charts_win"):
+            win = getattr(self, attr, None)
+            if win is None:
+                continue
+            try:
+                win.close()
+            except RuntimeError:                    # окно уже закрыто и удалено
+                pass
+            setattr(self, attr, None)
+
     def switch_profile(self, pid):
+        self.close_profile_windows()
         self.stop_rcon()
         save_config(self.cfg)            # текущие серверные настройки -> в запись старого профиля
         self.log_store.close()
@@ -94,6 +109,7 @@ class ProfilesMixin:
         self.log_store = open_stats_store(self.cfg)
         self.attach_store()
         self.players, self.bases = [], []
+        self._players_stale = False
         self.selected = self.selected_base = None
         self._html_cache.clear()
         self._period_sig = None
@@ -159,6 +175,7 @@ class ProfilesMixin:
         if r != QMessageBox.StandardButton.Yes:
             return
         pid = self.cfg["active_profile"]
+        self.close_profile_windows()
         self.stop_rcon()
         self.log_store.close()
         try:
@@ -193,12 +210,14 @@ class ProfilesMixin:
         cb.addItem("Текущий вайп", "current")
         for w in past:
             start = self.log_store.wipe_start_label(w)
-            mark = " 📁" if archive_map_path(w, self.cfg["world_size"]) else ""
-            cb.addItem(f"Вайп {start}{mark}", f"wipe:{w['id']}")
+            if archive_map_path(w, self.cfg["world_size"]):          # значок папки — карта вайпа есть в архиве
+                cb.addItem(icons.icon("📁"), f"Вайп {start}", f"wipe:{w['id']}")
+            else:
+                cb.addItem(f"Вайп {start}", f"wipe:{w['id']}")
         cb.addItem("За всё время", "all")
         if is_range_period(per):
-            cb.addItem("📅 " + self.log_store.period_label(), "range")
-        cb.addItem("📅 Выбрать даты…", "pick")
+            cb.addItem(icons.icon("📅"), self.log_store.period_label(), "range")
+        cb.addItem(icons.icon("📅"), "Выбрать даты…", "pick")
         if per is None:
             key = "all"
         elif is_range_period(per):
@@ -311,9 +330,11 @@ class ProfilesMixin:
 
     def on_stats_tick(self):
         self._tick += 1
-        live = bool(self.chat_worker and self.chat_worker.isRunning() and self.cfg.get("live_stats", True))
+        self._graveyard.reap()         # остановленные потоки, которые уже закончились, — забыть
+        live = bool(self.console_ready() and self.cfg.get("live_stats", True))
         self.logs_label.setText(f"Статистика: {self.log_store.n_players()} игроков" + (" · live" if live else ""))
         self.check_map_seed()
+        self.check_mutes()             # временные муты чата: снять, когда вышел срок
         self.fill_periods()
         self.update_dates_label()
         self.log_store.heat_flush(every=HEAT_LIVE_FLUSH if self.heat_live() else HEAT_FLUSH)

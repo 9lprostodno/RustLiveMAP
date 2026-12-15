@@ -1,14 +1,18 @@
 """Rust Live Map: модуль window_status."""
 
+import html
 import time
+from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QBoxLayout, QDialog, QMessageBox
 
+from . import icons
 from .config import (
     save_config,
 )
 from .dialogs import (
     SettingsDialog,
 )
+from .weather import block_icons, block_lines, day_phase
 from .workers import (
     BasesWorker,
     ConsoleWorker,
@@ -27,11 +31,42 @@ def _move_if(w, x, y):
 class StatusMixin:
     """Подключение к серверу, плашки состояния, настройки."""
 
+    WEATHER_STALE = 20 * 60
+
     def on_server_time(self, hours):
-        h = int(hours) % 24
-        m = int((hours - int(hours)) * 60)
-        icon = "☀" if 6 <= hours < 19 else "🌙"
-        self.time_label.setText(f"{icon} {h:02d}:{m:02d}")
+        self._srv_hours = hours
+        self.render_time_label()
+
+    def on_weather(self, w):
+        """weather.report раз в 5 минут."""
+        self._weather = w
+        self._weather_at = time.time()
+        self.render_time_label()
+
+    def render_time_label(self):
+        """Единый блок: [рассвет/день/закат/ночь] 14:55 [погода, если не ясно] [💨 сильный ветер].
+        Одна подсказка на весь блок — по строке на каждый значок, только то, что есть."""
+        hours = getattr(self, "_srv_hours", None)
+        w = getattr(self, "_weather", None)
+        if w is not None and time.time() - (getattr(self, "_weather_at", None) or 0) > self.WEATHER_STALE:
+            w = self._weather = None        # сервер давно не отвечает на weather.report — не показываем старое «ясно»
+        font = self.time_label.font()
+        parts = []
+        if hours is not None:
+            icon, _name = day_phase(hours)
+            h = int(hours) % 24
+            m = int((hours - int(hours)) * 60)
+            parts.append(f"{icons.img(icon, font=font)} {h:02d}:{m:02d}")
+        parts += [icons.img(k, font=font) for k in block_icons(w, hours)]
+        self.time_label.setText("&nbsp;".join(parts))
+        tip = "<br>".join((f"{icons.img(k, font=font)}&nbsp;" if k else "") + html.escape(t)
+                          for k, t in block_lines(w, hours))
+        self.time_card.set_html(f"<div style='white-space:pre'>{tip}</div>" if tip else "")
+
+    def clear_time_label(self):
+        self._srv_hours = None
+        self._weather = None
+        self.render_time_label()
 
     # ---------- RCON ----------
     def open_settings(self, ask_folder=False, mode=None):
@@ -76,26 +111,31 @@ class StatusMixin:
     def start_rcon(self):
         self.stop_rcon()
         if not self.rcon_configured():      # чистый запуск: не долбим сеть без настроек
-            self.rcon_label.setText("RCON: не настроен — откройте «⚙ Настройки» и укажите адрес и пароль")
+            self.rcon_label.setText("RCON: не настроен — откройте «Настройки» и укажите адрес и пароль")
             self.rcon_label.setStyleSheet("color: #f0a030;")
             return
         if self.ls_enabled() and not self.ls_state():     # сервер на этом ПК не запущен — не стучимся в закрытый порт
-            self.rcon_label.setText("Сервер не запущен — нажмите «▶ Запустить сервер»")
+            self.rcon_label.setText("Сервер не запущен — нажмите «Запустить сервер»")
             self.rcon_label.setStyleSheet("color: #f0a030;")
             return
 
         self._world_synced = False
+        self._console_up = False
+        # Сигналы потоков идут через обёртки _w_*: если поток уже остановлен (переподключение, смена сервера),
+        # его запоздавшие сигналы отбрасываются и не рисуют на карте игроков прежнего сервера.
         self.rcon = RconWorker(self.cfg)
-        self.rcon.players_updated.connect(self.on_players)
-        self.rcon.time_updated.connect(self.on_server_time)
-        self.rcon.info_updated.connect(self.on_server_info)
-        self.rcon.status_changed.connect(self.on_rcon_status)
+        self.rcon.players_updated.connect(self._w_players)
+        self.rcon.players_stale.connect(self._w_players_stale)
+        self.rcon.time_updated.connect(self._w_time)
+        self.rcon.weather_updated.connect(self._w_weather)
+        self.rcon.info_updated.connect(self._w_info)
+        self.rcon.status_changed.connect(self._w_rcon_status)
         self.rcon.start()
 
         if float(self.cfg.get("bases_interval") or 0) > 0:
             self.bases_worker = BasesWorker(self.cfg)
-            self.bases_worker.bases_updated.connect(self.on_bases)
-            self.bases_worker.status_changed.connect(self.bases_label.setText)
+            self.bases_worker.bases_updated.connect(self._w_bases)
+            self.bases_worker.status_changed.connect(self._w_bases_status)
             self.bases_worker.start()
         else:
             self.on_bases([])
@@ -103,34 +143,135 @@ class StatusMixin:
 
         if float(self.cfg.get("teams_interval") or 0) > 0:
             self.teams_worker = TeamsWorker(self.cfg)
-            self.teams_worker.team_info.connect(self.on_team_info)
+            self.teams_worker.team_info.connect(self._w_team_info)
             self.teams_worker.start()
 
         if self.cfg.get("chat_enabled", True) or self.cfg.get("live_stats", True):
             self.chat_worker = ConsoleWorker(self.cfg, self.log_store)
-            self.chat_worker.chat_received.connect(self.on_chat)
-            self.chat_worker.console_lines.connect(self.on_console_lines)
-            self.chat_worker.status_changed.connect(self.on_chat_status)
-            self.chat_worker.host_seen.connect(self.on_host_seen)
+            self.chat_worker.chat_received.connect(self._w_chat)
+            self.chat_worker.console_lines.connect(self._w_console)
+            self.chat_worker.server_lines.connect(self._w_server_lines)
+            self.chat_worker.status_changed.connect(self._w_chat_status)
+            self.chat_worker.link_changed.connect(self._w_link)
+            self.chat_worker.host_seen.connect(self._w_host)
+            self.chat_worker.mod_result.connect(self._w_mod_result)
             self.chat_worker.start()
 
-        self.a_conn.setText("⏹ Отключиться")
+        # значок вилки, а не ⏹: квадрат стоит у «Остановить сервер» рядом, и в узком окне, где остаются одни значки,
+        # две кнопки выглядели одинаково
+        icons.set_text(self.a_conn, "🔌 Отключиться")
 
     def stop_rcon(self):
+        """Остановить связь с сервером, не дожидаясь потоков: каждый получает stop() (флаг + обрыв сокета),
+        а ссылка на него хранится в «кладбище» до его сигнала finished. Раньше окно ждало 4 с и бросало
+        поток, который ещё ждал ответа зависшего сервера (таймаут подключения 5 с), — программа падала."""
         workers = [w for w in (self.rcon, self.bases_worker, self.teams_worker, self.chat_worker) if w]
-        for w in workers:   # сначала сигнал остановки всем, потом ожидание — быстрее закрытие
-            w.stop()
         for w in workers:
-            w.wait(4000)
+            w.stop()
+        until = time.time() + 0.15     # обычно потоки выходят сразу; зависший — не держит окно
+        for w in workers:
+            w.wait(max(0, int((until - time.time()) * 1000)))
+            self._graveyard.add(w)
         self.rcon = None
         self.bases_worker = None
         self.teams_worker = None
         self.chat_worker = None
-        self.a_conn.setText("🔌 Подключиться")
+        self._console_up = False
+        icons.set_text(self.a_conn, "🔌 Подключиться")
+        if workers:                            # последнее «отключено» от самого потока теперь не придёт (он отпущен)
+            self.on_rcon_status("RCON: отключено", False)
+
+    # ---------- сигналы потоков связи ----------
+    def _stale_signal(self):
+        """Сигнал от потока связи, который окно уже остановило (сам поток ещё доживает)."""
+        try:
+            snd = self.sender()
+        except (RuntimeError, AttributeError, TypeError):
+            return False
+        if snd is None or not isinstance(snd, QThread):
+            return False
+        return not any(snd is w for w in (self.rcon, self.bases_worker, self.teams_worker, self.chat_worker))
+
+    def _w_players(self, players):
+        if not self._stale_signal():
+            self.set_players_stale(False)
+            self.on_players(players)
+
+    def _w_players_stale(self):
+        if not self._stale_signal():
+            self.set_players_stale(True)
+
+    def _w_time(self, hours):
+        if not self._stale_signal():
+            self.on_server_time(hours)
+
+    def _w_weather(self, w):
+        if not self._stale_signal():
+            self.on_weather(w)
+
+    def _w_info(self, info):
+        if not self._stale_signal():
+            self.on_server_info(info)
+
+    def _w_rcon_status(self, text, ok):
+        if not self._stale_signal():
+            self.on_rcon_status(text, ok)
+
+    def _w_bases(self, bases):
+        if not self._stale_signal():
+            self.on_bases(bases)
+
+    def _w_bases_status(self, text):
+        if not self._stale_signal():
+            self.bases_label.setText(text)
+
+    def _w_team_info(self, info):
+        if not self._stale_signal():
+            self.on_team_info(info)
+
+    def _w_chat(self, entries):
+        if not self._stale_signal():
+            self.on_chat(entries)
+
+    def _w_console(self, items):
+        self.on_console_lines(items)           # свои строки (ответы, ошибки модерации) показываем и от старого потока
+
+    def _w_server_lines(self, items):
+        if not self._stale_signal():
+            self.on_console_lines(items, server=True)
+
+    def _w_chat_status(self, text):
+        if not self._stale_signal():
+            self.on_chat_status(text)
+
+    def _w_link(self, up):
+        if not self._stale_signal():
+            self._console_up = bool(up)
+
+    def _w_host(self, host):
+        if not self._stale_signal():
+            self.on_host_seen(host)
+
+    def _w_mod_result(self, note, ok):
+        self.on_mod_result(note, ok)
+
+    def console_ready(self):
+        """Консоль сервера подключена прямо сейчас: флаг ставит удачное подключение (RCON принял пароль),
+        снимает разрыв. Пока поток переподключается, команды не принимаются и не копятся."""
+        return bool(self.chat_worker) and bool(getattr(self, "_console_up", False))
+
+    def set_players_stale(self, stale):
+        """Сервер не ответил на запрос игроков: список не стираем, а помечаем «устарело»."""
+        stale = bool(stale)
+        if stale == getattr(self, "_players_stale", False):
+            return
+        self._players_stale = stale
+        self.update_online_label()
 
     def reposition_hud(self):
         # Зовётся и на каждый шаг прокрутки карты: ничего не делаем, если плашки уже на месте.
         vp = self.view.viewport()
+        self._fit_count_label(vp.width() - 24)
         lay = self.hud.layout()
         chips = [c for c in (self.count_label, self.info_label, self.upd_label) if not c.isHidden()]
         row = sum(c.sizeHint().width() for c in chips) + lay.spacing() * max(0, len(chips) - 1)
@@ -193,9 +334,9 @@ class StatusMixin:
         pc = "#39d353" if pf["proc"] < 60 else "#f0c040" if pf["proc"] < 200 else "#ff6b6b"
         perf = (f" &nbsp;·&nbsp; <span style='color:{pc}'>⚡ {pf['proc']:.0f} мс</span> "
                 f"<span style='color:#999'>↓{pf['pl_kb']:.0f} КБ</span>") if self.players else ""
-        self.info_label.setText(
+        self.info_label.setText(icons.rich(
             f"<span style='color:{v['fc']}'>🖥 {v['fps']:.0f} FPS</span> &nbsp;·&nbsp; ⏱ {fmt_uptime(v['up'])} &nbsp;·&nbsp; "
-            f"<span style='color:{v['mc']}'>🧠 {fmt_mem(v['mem'])}</span>{perf}&nbsp;")
+            f"<span style='color:{v['mc']}'>🧠 {fmt_mem(v['mem'])}</span>{perf}&nbsp;", font=self.info_label.font()))
         self.info_label.show()
         self.info_label.setToolTip(
             f"{v['head']}\n{v['mem_line']}\n{v['tail']}\n"
@@ -225,14 +366,31 @@ class StatusMixin:
                 extra += f" (+{q} в очереди)"
             if j:
                 extra += f" (+{j} входят)"
-        self.count_label.setText(f"Online: {n}{mx}{extra}{self._hp_note}")
+        stale = bool(getattr(self, "_players_stale", False) and self.players)
+        self._count_text = (f"Online: {n}{mx}{extra}{self._hp_note}", stale)
+        self.count_label.setToolTip("Сервер не ответил на запрос списка игроков — показан прежний список"
+                                    if stale else "")
         self.reposition_hud()
+
+    def _fit_count_label(self, room):
+        """Пометка «устарело» у плашки Online: словом, если хватает ширины карты, иначе значком ⚠
+        (узкое окно, крупный масштаб Windows) — плашка не вылезает за край карты."""
+        base, stale = getattr(self, "_count_text", (self.count_label.text(), False))
+        text = base
+        if stale:
+            text = f"{html.escape(base)} <span style='color:#f0a030'>· устарело</span>"
+            fm = self.count_label.fontMetrics()
+            if fm.horizontalAdvance(base + " · устарело") + 26 > room:
+                text = f"{html.escape(base)} " + icons.img("⚠", font=self.count_label.font())
+        if text != self.count_label.text():
+            self.count_label.setText(text)
 
     def on_rcon_status(self, text, ok):
         self.rcon_label.setText(text)
         if not ok:
-            self.time_label.setText("")
+            self.clear_time_label()
             self.clear_server_info()
+            self.set_players_stale(True)       # связи нет — список игроков на карте прежний
         self.rcon_label.setStyleSheet("color: #39d353;" if ok else "color: #f0a030;")
 
     def on_host_seen(self, host):

@@ -9,6 +9,7 @@ from PySide6.QtCore import QDate, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QAbstractItemView, QCalendarWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QFileDialog, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
+from . import icons
 from .updatecheck import DEFAULT_URL as DEFAULT_UPDATE_URL
 from .localserver import find_exe_dir, find_steamcmd
 from .fsbackend import (
@@ -220,12 +221,12 @@ class WipesDialog(QDialog):
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color:#999")
 
-        b2 = QPushButton("➕ Граница вручную…")
+        b2 = icons.apply(QPushButton("➕ Граница вручную…"))
         b2.clicked.connect(self.add_manual)
-        b5 = QPushButton("🗺 Загрузить карту…")
+        b5 = icons.apply(QPushButton("🗺 Загрузить карту…"))
         b5.setToolTip("Файл .map или PNG для выбранного вайпа (карта сохранится в архив карт)")
         b5.clicked.connect(self.assign_png)
-        b4 = QPushButton("🗑 Удалить вайп с данными")
+        b4 = icons.apply(QPushButton("🗑 Удалить вайп с данными"))
         b4.setToolTip("Удалить выбранный вайп и всю его статистику (перед этим делается копия базы)")
         b4.clicked.connect(self.delete_selected)
         close = QPushButton("Закрыть")
@@ -480,6 +481,11 @@ class SettingsDialog(QDialog):
         self.key_btn.clicked.connect(self._browse_key)
         self.ftp_tls = QCheckBox("FTPS (шифрование TLS)")
         self.ftp_tls.setChecked(bool(cfg.get("ftp_tls")))
+        self.ftp_trust = QCheckBox("Доверять сертификату сервера (самоподписанный)")
+        self.ftp_trust.setChecked(bool(cfg.get("ftp_tls_trust")))
+        self.ftp_trust.setToolTip("Обычно сертификат FTPS-сервера проверяется: так пароль не уйдёт подставному серверу.\n"
+                                  "Включите, только если на вашем сервере самоподписанный сертификат и проверка "
+                                  "не проходит.\nШифрование останется, но подлинность сервера проверяться не будет.")
         self.ftp_test = QPushButton("Проверить")
         self.ftp_test.clicked.connect(self._test_source)
         self._test_job = None
@@ -510,7 +516,9 @@ class SettingsDialog(QDialog):
         rl.addLayout(r2)
         rl.addWidget(self.key_row)
         rl.addWidget(self.ftp_tls)
-        self.ftp_warn = QLabel("⚠ Обычный FTP передаёт пароль и файлы открытым текстом. Лучше FTPS или SFTP.")
+        rl.addWidget(self.ftp_trust)
+        self.ftp_warn = QLabel(icons.rich("⚠ Обычный FTP передаёт пароль и файлы открытым текстом. Лучше FTPS или SFTP.",
+                                          escape=True))
         self.ftp_warn.setWordWrap(True)
         self.ftp_warn.setStyleSheet("color:#f0c040")
         rl.addWidget(self.ftp_warn)
@@ -773,6 +781,7 @@ class SettingsDialog(QDialog):
         self.host_row.setVisible(p in ("ftp", "sftp"))
         self.key_row.setVisible(p == "sftp")
         self.ftp_tls.setVisible(p == "ftp")
+        self.ftp_trust.setVisible(p == "ftp" and self.ftp_tls.isChecked())
         self.ftp_warn.setVisible(p == "ftp" and not self.ftp_tls.isChecked() and on)
         self.ftp_user.setPlaceholderText("логин (пусто — текущая учётная запись Windows)" if p == "smb" else "логин")
         if self.ftp_port.value() in (21, 22):             # стандартный порт подставляем сами
@@ -800,6 +809,7 @@ class SettingsDialog(QDialog):
                 "srv_root": "",
                 "ftp_host": conn[0], "ftp_port": conn[1], "ftp_user": self.ftp_user.text().strip(),
                 "ftp_pass": self.ftp_pass.text(), "ftp_tls": self.ftp_tls.isChecked(),
+                "ftp_tls_trust": self.ftp_tls.isChecked() and self.ftp_trust.isChecked(),
                 "ssh_key": self.ssh_key.text().strip(), "ssh_hostkey": self._hostkey}
 
     def _test_source(self):

@@ -7,6 +7,7 @@ import hashlib
 import os
 import posixpath
 import shutil
+import ssl
 import stat
 import sys
 from pathlib import Path
@@ -179,13 +180,34 @@ def _mdtm(text):
         return 0
 
 
+def tls_context(trust=False):
+    """TLS для FTPS. По умолчанию сертификат сервера проверяется (системные центры сертификации + имя хоста):
+    без этого пароль мог бы уйти подставному серверу. trust=True — для самоподписанного сертификата
+    (галочка в настройках профиля): шифрование остаётся, проверка подлинности сервера — нет."""
+    ctx = ssl.create_default_context()
+    if trust:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+CERT_HINT = ("Сертификат FTPS-сервера не прошёл проверку ({}). Если на сервере самоподписанный сертификат, "
+             "включите «Доверять сертификату сервера» в «Настройках» → «Папка сервера».")
+
+
 class FtpFs(BaseFs):
-    def __init__(self, host, port=21, user="", password="", tls=False, timeout=20):
-        self.ftp = (ftplib.FTP_TLS if tls else ftplib.FTP)(timeout=timeout)
-        self.ftp.connect(host, int(port or 21))
-        self.ftp.login(user or "anonymous", password or "")
-        if tls:
-            self.ftp.prot_p()
+    def __init__(self, host, port=21, user="", password="", tls=False, timeout=20, trust=False):
+        self.ftp = ftplib.FTP_TLS(context=tls_context(trust), timeout=timeout) if tls else ftplib.FTP(timeout=timeout)
+        try:
+            self.ftp.connect(host, int(port or 21))
+            if tls:
+                self.ftp.auth()            # TLS до передачи логина и пароля
+            self.ftp.login(user or "anonymous", password or "")
+            if tls:
+                self.ftp.prot_p()
+        except ssl.SSLCertVerificationError as e:
+            self.close()
+            raise ConnectionError(CERT_HINT.format(getattr(e, "verify_message", "") or e)) from None
         self.ftp.set_pasv(True)
 
     def close(self):
@@ -432,7 +454,7 @@ def make_backend(cfg):
         if not cfg.get("ftp_host"):
             raise ValueError("Укажите адрес FTP-сервера.")
         return FtpFs(cfg["ftp_host"], cfg.get("ftp_port") or 21, cfg.get("ftp_user"), cfg.get("ftp_pass"),
-                     bool(cfg.get("ftp_tls")))
+                     bool(cfg.get("ftp_tls")), trust=bool(cfg.get("ftp_tls_trust")))
     if p == "sftp":
         if not cfg.get("ftp_host"):
             raise ValueError("Укажите адрес SSH-сервера.")

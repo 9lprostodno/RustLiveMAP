@@ -89,8 +89,9 @@ class TrayMixin:
         self._really_quit = True
         if self.tray is not None:
             self.tray.hide()
-        self.close()
-        QApplication.quit()
+        self.close()                   # closeEvent останавливает потоки и сам выходит, когда они закончатся
+        if not getattr(self, "_exit_started", False):
+            QApplication.quit()
 
     def handle_close(self, e):
         """True — окно только прячем (в трей), событие проигнорировано."""

@@ -3,6 +3,7 @@
 import html
 import re
 import time
+from collections import deque
 
 from .chat import (
     chat_file_line,
@@ -35,11 +36,20 @@ class ChatMixin:
                 f"<span style='color:#999'>{channel}</span>"
                 f"<b style='color:{color}'>{name}</b>: {esc(e['text'])}")
 
+    CHAT_SEEN_MAX = 5000            # столько последних показанных сообщений помним, чтобы не показать их снова
+
+    def _remember_chat(self, line):
+        self._chat_hist.add(line)
+        self._chat_hist_q.append(line)
+        while len(self._chat_hist_q) > self.CHAT_SEEN_MAX:
+            self._chat_hist.discard(self._chat_hist_q.popleft())
+
     def load_chat_history(self):
         # хвост сегодняшнего архива — чтобы после запуска чат не был пустым
         self._chat_hist = set()
+        self._chat_hist_q = deque()
         for day, line in tail_chat_lines(chat_dir(), 150):
-            self._chat_hist.add(line)
+            self._remember_chat(line)
             self.chat_view.append(f"<span style='color:#777'>{html.escape(day[8:10] + '.' + day[5:7])} "
                                   f"{html.escape(line)}</span>")
 
@@ -71,17 +81,24 @@ class ChatMixin:
             rows.append(f"<span style='color:#777'>{day[8:10]}.{day[5:7]}.{day[:4]}</span> {txt}")
         self.search_view.setHtml(head + ("<br>".join(rows) if rows else "<i>Ничего не найдено</i>"))
 
-    CONSOLE_COLORS = {"Error": "#ff6b6b", "Warning": "#f0a030", "Reply": "#7fd1ff", "Cmd": "#9be37f"}
+    CONSOLE_COLORS = {"Error": "#ff6b6b", "Warning": "#f0a030", "Reply": "#7fd1ff", "Cmd": "#9be37f",
+                      "Mod": "#e0a0ff", "Info": "#8a8a8a"}
 
     def _console_html(self, ts, typ, text):
         color = self.CONSOLE_COLORS.get(typ, "#d4d4d4")
-        return (f"<span style='color:#666'>{time.strftime('%H:%M:%S', time.localtime(ts))}</span> "
+        # ts None — строка из файла лога, записанная до открытия окна: когда она случилась, неизвестно
+        # (Rust не пишет время в лог), поэтому вместо часов прочерк, а не время чтения файла
+        when = time.strftime('%H:%M:%S', time.localtime(ts)) if ts is not None else "--:--:--"
+        tag = "<b style='color:#c07cff'>[Mod]</b> " if typ == "Mod" else ""     # действия модерации видно сразу
+        return (f"<span style='color:#666'>{when}</span> {tag}"
                 f"<span style='color:{color};white-space:pre-wrap'>{html.escape(text)}</span>")
 
-    def on_console_lines(self, items):
+    def on_console_lines(self, items, server=False):
+        """server=True — вывод консоли сервера (рассылка RCON); иначе — свои строки программы:
+        команды, ответы на них, модерация, ошибки отправки."""
         for sink in list(getattr(self, "_console_sinks", ())):    # окно «Консоль» получает те же строки
             try:
-                sink(items)
+                sink(items, server)
             except RuntimeError:
                 self._console_sinks.remove(sink)
         for ts, typ, text in items:
@@ -91,10 +108,10 @@ class ChatMixin:
         self.console_buf.clear()
 
     def run_console_command(self, cmd):
-        """Отправляет команду серверу по RCON. Возвращает текст ошибки или None."""
-        if not (self.chat_worker and self.chat_worker.isRunning()):
-            return "Нет подключения к серверу — команда не отправлена"
-        self.chat_worker.send_command(cmd)
+        """Отправляет команду серверу по RCON. Возвращает текст ошибки или None.
+        Во время переподключения команда не принимается (не встаёт в очередь, чтобы не выполниться потом)."""
+        if not self.console_ready() or self.chat_worker.send_command(cmd) is False:
+            return "Нет подключения к консоли сервера — команда не отправлена"
         return None
 
     def on_chat(self, entries):
@@ -103,8 +120,12 @@ class ChatMixin:
         for e in entries:
             if e.get("channel") == 1:                      # чат команды — в базу (привязка к команде по составу)
                 self.log_store.add_team_chat(e["time"], e["user_id"], e["name"], e["text"])
-            if chat_file_line(e) in self._chat_hist:      # уже показано из архива при запуске
+            # Уже показано: из архива при запуске или раньше в этом сеансе. После переподключения новый поток
+            # консоли снова получает хвост чата (chat.tail), и без этой проверки те же сообщения шли в панель повторно.
+            line = chat_file_line(e)
+            if line in self._chat_hist:
                 continue
+            self._remember_chat(line)
             self.chat_view.append(self.format_chat(e))
         if at_bottom:
             sb.setValue(sb.maximum())
@@ -112,4 +133,5 @@ class ChatMixin:
     def on_chat_status(self, text):
         if text != self._chat_status_last:  # не спамим одинаковыми ошибками
             self._chat_status_last = text
-            self.chat_view.append(f"<i style='color:#f0a030'>{html.escape(text)}</i>")
+            color = "#7fd17f" if text.endswith("подключено") else "#f0a030"
+            self.chat_view.append(f"<i style='color:{color}'>{html.escape(text)}</i>")

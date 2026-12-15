@@ -1,5 +1,6 @@
 """Rust Live Map: модуль app."""
 
+import os
 import sys
 from PySide6.QtGui import QColor, QImageReader, QPalette
 from PySide6.QtWidgets import QApplication
@@ -124,4 +125,16 @@ def main():
         win.start_minimized()
     else:
         win.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    from .threads import alive
+    if alive():
+        # Поток так и не остановился (например, подключение к серверу висит в разрешении имени). Обычный выход
+        # Python удалил бы его работающим, и Qt аварийно завершил бы программу. Всё нужное уже сохранено
+        # (настройки, база статистики закрыта в closeEvent) — завершаем процесс сразу, без аварии.
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(code)
+    sys.exit(code)

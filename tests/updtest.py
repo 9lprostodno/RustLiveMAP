@@ -95,7 +95,7 @@ assert "f0c040" in w.upd_label.t and "не ответило" in w.upd_label.tip 
 clock[0] = base + 5 * 60 + 50; w.tick_update(); assert len(started) == 2      # тот же слот :05 — повторно не спрашиваем
 clock[0] = base + 10 * 60; w.tick_update(); assert len(started) == 3          # :10
 started[-1].finish({"ok": True, "build": "999", "updated": int(base) + 600, "at": clock[0]})
-assert "⬆" in w.upd_label.t and "Вышло обновление" in w.upd_label.tip         # игра обновлена после старта сервера
+assert "up-arrow" in w.upd_label.t and "Вышло обновление" in w.upd_label.tip         # игра обновлена после старта сервера
 for m in (20, 30, 44): clock[0] = base + m * 60; w.tick_update()
 assert len(started) == 3                                                       # с :16 до :44 не проверяем
 clock[0] = base + 45 * 60; w.tick_update(); assert len(started) == 4          # :45

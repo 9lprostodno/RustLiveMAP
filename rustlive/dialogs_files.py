@@ -6,11 +6,13 @@ import os
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout
 
+from . import icons
 from .fsbackend import BaseFs, LocalFs, make_backend, proto_of
+from .threads import track
 from .uifit import fit_window
 
 MAX_EDIT_BYTES = 2 * 1024 * 1024      # файлы больше этого в редакторе не открываем
@@ -145,6 +147,7 @@ class FsJob(QThread):
     def __init__(self, fn, parent=None):
         super().__init__(parent)
         self.fn = fn
+        track(self)
 
     def run(self):
         try:
@@ -199,8 +202,9 @@ class ServerFilesDialog(QDialog):
         self.entries = []
         self._job = None
         self._busy = False
+        self._close_pending = False
 
-        self.btn_up = QPushButton("⬆")
+        self.btn_up = icons.apply(QPushButton("⬆"))
         self.btn_up.setToolTip("На уровень выше (Backspace)")
         self.btn_up.setFixedWidth(36)
         self.btn_up.clicked.connect(self.go_up)
@@ -227,20 +231,26 @@ class ServerFilesDialog(QDialog):
         self.status.setWordWrap(True)
 
         # на виду только самое частое; остальное (правка, переименование, новая папка, обновление) — по правому клику
-        self.btn_down = QPushButton("⬇ Скачать")
+        self.btn_down = icons.apply(QPushButton("⬇ Скачать"))
         self.btn_down.clicked.connect(self.download)
-        self.btn_up_load = QPushButton("⬆ Загрузить")
+        self.btn_up_load = icons.apply(QPushButton("⬆ Загрузить"))
         um = QMenu(self.btn_up_load)
         um.addAction("Файлы…", self.upload_files)
         um.addAction("Папку…", self.upload_folder)
         self.btn_up_load.setMenu(um)
-        self.btn_del = QPushButton("🗑 Удалить")
+        self.btn_del = icons.apply(QPushButton("🗑 Удалить"))
         self.btn_del.clicked.connect(self.delete)
         self.btns = [self.btn_down, self.btn_up_load, self.btn_del]
         row = QHBoxLayout()
         for b in self.btns:
             row.addWidget(b)
         row.addStretch(1)
+
+        # Enter в поле пути только переходит в папку: иначе QDialog заодно нажимал бы кнопку с autoDefault
+        # (следующую по фокусу — «Скачать»)
+        for b in (self.btn_up, *self.btns):
+            b.setAutoDefault(False)
+            b.setDefault(False)
 
         lay = QVBoxLayout(self)
         lay.addLayout(top)
@@ -272,12 +282,37 @@ class ServerFilesDialog(QDialog):
         m.addAction("📁 Новая папка", self.make_dir)
         m.addSeparator()
         m.addAction("⟳ Обновить", self.refresh)
+        icons.apply_menu(m)
         m.exec(self.table.viewport().mapToGlobal(pos))
 
     def reject(self):
         if self._busy:
             return                                   # дождёмся конца операции, чтобы не оборвать запись на сервере
         super().reject()
+
+    def closeEvent(self, e):
+        """Закрытие программой (смена сервера, выход), пока идёт операция: окно прячем, а закрываем, когда
+        операция закончится. Удалить окно раньше нельзя — вместе с ним удалился бы работающий поток."""
+        job = self._job
+        try:
+            running = job is not None and job.isRunning()
+        except RuntimeError:
+            running = False
+        if running:
+            e.ignore()
+            self.hide()
+            if not self._close_pending:
+                self._close_pending = True
+                job.finished.connect(self._job_done_close)      # метод окна: выполнится в потоке интерфейса
+            return
+        super().closeEvent(e)
+
+    def _job_done_close(self):
+        QTimer.singleShot(300, self._close_now)    # finished приходит чуть раньше, чем поток окончательно выходит
+
+    def _close_now(self):
+        self._busy = False
+        self.close()
 
     def run(self, work, done, text="Работаю с сервером…"):
         """work(fs) выполняется в потоке с отдельным подключением; done(результат) — в окне."""
@@ -325,7 +360,9 @@ class ServerFilesDialog(QDialog):
             self.entries = sort_entries(entries)
             self.table.setRowCount(len(self.entries))
             for r, e in enumerate(self.entries):
-                it = QTableWidgetItem(("📁 " if e.is_dir else "") + e.name)
+                it = QTableWidgetItem(e.name)
+                if e.is_dir:
+                    it.setIcon(icons.icon("📁"))
                 it.setData(Qt.ItemDataRole.UserRole, e.name)
                 self.table.setItem(r, 0, it)
                 self.table.setItem(r, 1, QTableWidgetItem("" if e.is_dir else fmt_size(e.size)))
@@ -472,7 +509,7 @@ class ServerFilesDialog(QDialog):
         sel = self.selected()
         if not sel:
             return self.say("Выберите, что удалить.", True)
-        names = [("📁 " if e.is_dir else "") + e.name for e in sel]
+        names = [e.name + ("/" if e.is_dir else "") for e in sel]
         text = "Удалить с сервера:\n  " + "\n  ".join(names[:12]) + ("\n  …" if len(names) > 12 else "")
         if any(e.is_dir for e in sel):
             text += "\n\nПапки удаляются вместе со всем содержимым."

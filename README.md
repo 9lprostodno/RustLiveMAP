@@ -281,6 +281,8 @@ RustLiveMAP/
 
 [MIT](LICENSE). Зависимости (PySide6, paramiko, websocket-client, rust-map-parser) распространяются под
 собственными лицензиями. Перед распространением готового exe проверьте их условия.
+Значки интерфейса — [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) © Microsoft, лицензия MIT
+([assets/fluent-emoji/LICENSE](assets/fluent-emoji/LICENSE)).
 
 ---
 
