@@ -26,6 +26,8 @@ from .periods import (
 class PlayersMixin:
     """Игроки, базы, выбор объектов, метки событий на карте."""
 
+    ALL_NOW = "сейчас"                  # «Был в игре» у тех, кто онлайн
+
     # ---------- данные игроков ----------
     def on_players(self, players):
         t0 = time.perf_counter()
@@ -149,10 +151,12 @@ class PlayersMixin:
             t.clearSelection()
             t.setRowCount(len(rows))
             self._all_sids = [r[0] for r in rows]
+            # время из логов (последнее событие игрока): у того, кто сейчас в игре, оно отстаёт на десятки минут —
+            # на боевом сервере игрок онлайн, а «Был в игре 12:43». Онлайн показываем «сейчас».
+            self._all_last = [time.strftime("%d.%m %H:%M", time.localtime(r[2])) if r[2] else "—" for r in rows]
             green = QBrush(QColor("#39d353"))
-            for r, (sid, name, last) in enumerate(rows):
-                vals = (name, time.strftime("%d.%m %H:%M", time.localtime(last)) if last else "—",
-                        "●" if sid in online else "")
+            for r, (sid, name, _last) in enumerate(rows):
+                vals = (name, self.ALL_NOW if sid in online else self._all_last[r], "●" if sid in online else "")
                 for c, v in enumerate(vals):
                     item = t.item(r, c)
                     if item is None:
@@ -177,11 +181,13 @@ class PlayersMixin:
         """Обновить только колонку «●» в таблице всех игроков (на больших серверах онлайн меняется постоянно)."""
         t = self.all_table
         t.blockSignals(True)
+        last = getattr(self, "_all_last", None) or []
         for r, sid in enumerate(self._all_sids):
-            want = "●" if sid in online else ""
-            it = t.item(r, 2)
-            if it is not None and it.text() != want:
-                it.setText(want)
+            on = sid in online
+            for c, want in ((2, "●" if on else ""), (1, self.ALL_NOW if on else (last[r] if r < len(last) else None))):
+                it = t.item(r, c)
+                if it is not None and want is not None and it.text() != want:
+                    it.setText(want)
         t.blockSignals(False)
 
     def on_tab_changed(self, _i):

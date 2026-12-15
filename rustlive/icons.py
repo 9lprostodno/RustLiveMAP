@@ -19,8 +19,8 @@ import os
 import shutil
 import tempfile
 
-from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QFontMetrics, QGuiApplication, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer     # явный импорт: PyInstaller кладёт QtSvg в exe
 from PySide6.QtWidgets import QAbstractButton, QToolButton
 
@@ -49,6 +49,8 @@ EMOJI = {
     "☁": "cloud", "🌤": "sun-behind-small-cloud", "💨": "dashing-away", "⏭": "next-track-button",
     # время суток у часов
     "🌅": "sunrise", "🌇": "sunset",
+    # «Новости сервера» (newspaper.svg нарисован для программы в том же стиле, его нет в наборе Fluent)
+    "📰": "newspaper",
 }
 
 # размеры растров внутри QIcon: 16–32 логических пикселя при масштабе 100–300 %
@@ -154,6 +156,107 @@ def apply_menu(menu):
         apply(a)
     return menu
 
+
+# ---------- пункты меню с галочкой ----------
+# В стиле Fusion у пункта со значком галочка не рисуется: значок стоит на её месте, а включённый пункт отличается
+# только едва заметной рамкой. В меню «События» не было видно, какие виды включены. Поэтому у таких пунктов на
+# месте значка рисуется сам флажок: включён — зелёный квадрат с белой галочкой, выключен — пустой квадрат.
+# Для выбора одного из нескольких (Heatmap) — кружок с точкой. Флажок во весь размер значка, растёт с масштабом.
+
+_check_icons = {}
+
+
+def _check_image(px, on, radio):
+    img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(0)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    lw = max(1.0, px / 14)
+    m = px * 0.1 + lw / 2
+    r = QRectF(m, m, px - 2 * m, px - 2 * m)
+    green = QColor("#2ea043")
+    if on:
+        p.setPen(QPen(green.lighter(125), lw))
+        p.setBrush(green)
+    else:
+        p.setPen(QPen(QColor("#9a9aa2"), lw))
+        p.setBrush(QColor(255, 255, 255, 14))
+    if radio:
+        p.drawEllipse(r)
+        if on:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("white"))
+            d = r.width() * 0.42
+            p.drawEllipse(QRectF(r.center().x() - d / 2, r.center().y() - d / 2, d, d))
+    else:
+        p.drawRoundedRect(r, r.width() * 0.2, r.width() * 0.2)
+        if on:
+            pen = QPen(QColor("white"), max(1.3, px * 0.12))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            x, y, s = r.x(), r.y(), r.width()
+            p.drawPolyline([QPointF(x + s * 0.22, y + s * 0.52), QPointF(x + s * 0.42, y + s * 0.72),
+                            QPointF(x + s * 0.78, y + s * 0.3)])
+    p.end()
+    return img
+
+
+def checked_icon(on, radio=False):
+    """Флажок для пункта меню: on — зелёный с галочкой (или кружок с точкой при radio), иначе пустой."""
+    ck = (bool(on), bool(radio))
+    ic = _check_icons.get(ck)
+    if ic is None:
+        ic = QIcon()
+        for px in _PX:
+            ic.addPixmap(QPixmap.fromImage(_check_image(px, bool(on), bool(radio))))
+        _check_icons[ck] = ic
+    return ic
+
+def _badge_image(name, px, n):
+    img = _render(name, px)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    s = "99+" if n > 99 else str(n)
+    h = px * 0.58
+    f = p.font()
+    f.setPixelSize(max(6, round(h * 0.78)))
+    f.setBold(True)
+    p.setFont(f)
+    w = min(float(px), max(h, QFontMetrics(f).horizontalAdvance(s) + h * 0.45))
+    r = QRectF(px - w, 0, w, h)
+    p.setPen(QPen(QColor(20, 20, 22), max(1.0, px / 20)))
+    p.setBrush(QColor("#e5484d"))
+    p.drawRoundedRect(r, h / 2, h / 2)
+    p.setPen(QColor("white"))
+    p.drawText(r, Qt.AlignmentFlag.AlignCenter, s)
+    p.end()
+    return img
+
+
+def badge_icon(key, n):
+    """Значок с красным кружком и числом в правом верхнем углу (непрочитанные новости); n <= 0 — обычный значок."""
+    name = name_of(key)
+    if name is None or n <= 0:
+        return icon(key)
+    ic = QIcon()
+    for px in _PX:
+        ic.addPixmap(QPixmap.fromImage(_badge_image(name, px, int(n))))
+    return ic
+
+
+def menu_check(action, radio=False):
+    """Пункт меню с галочкой: на месте значка — флажок, который видно (см. выше). Цветной значок у такого пункта
+    не показывается, название остаётся. Только для действий, которые живут в меню, не на панели инструментов."""
+
+    def update(*_):
+        action.setIcon(checked_icon(action.isChecked(), radio))
+
+    action.toggled.connect(update)
+    update()
+    return action
 
 def text_px(font=None):
     """Размер значка в строке текста: не выше строки, чтобы высота надписей и кнопок не менялась."""

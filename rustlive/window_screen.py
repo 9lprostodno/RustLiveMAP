@@ -1,8 +1,9 @@
 """Rust Live Map: раскладка панелей и вывод карты на весь экран / в отдельное окно / на другой монитор."""
 
 import base64
+import time
 
-from PySide6.QtCore import QPoint, QSize, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QMenu, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
@@ -12,6 +13,102 @@ from .uifit import FRAME_H, avail_rect, keep_on_screen
 
 MAP_MIN_W, MAP_MIN_H = 300, 220      # карта не сжимается в полоску: в узком окне сначала уступают панели
 DEFAULT_W, DEFAULT_H = 1900, 1000    # окно при первом запуске на мониторе больше Full HD (2560×1440 и т. п.)
+
+
+class DockWidthKeeper(QObject):
+    """Ширина панелей «Чат» и «Статистика» при сжатии и расширении окна.
+
+    В узком окне Qt сначала сжимает карту (до MAP_MIN_W), потом панели. При обратном расширении весь прирост
+    достаётся карте, и панели оставались узкими: после «сжать окно — развернуть» ширину приходилось
+    возвращать мышкой. Здесь запоминается ширина, которую выбрал пользователь (перетаскиванием границы
+    панели), и при расширении окна панели возвращаются к ней — в том же порядке, в каком сжимались:
+    карта при этом не становится уже MAP_MIN_W."""
+    FIX_QUIET = 0.4          # сек после своего resizeDocks: изменения ширины — наши, а не пользователя
+
+    def __init__(self, win, docks, saved=None):
+        super().__init__(win)
+        self.win = win
+        self.docks = list(docks)
+        self.pref = {}
+        for k, v in (saved or {}).items():
+            try:
+                if int(v) > 0:
+                    self.pref[str(k)] = int(v)
+            except (TypeError, ValueError):
+                pass
+        self.win_w = 0
+        self._quiet_until = 0.0
+        self._pending = False
+        for d in self.docks:
+            d.installEventFilter(self)
+
+    def _side(self, d):
+        """Слева или справа от карты (видима, не отдельным окном) — иначе None."""
+        if d.isFloating() or not d.isVisible():
+            return None
+        area = self.win.dockWidgetArea(d)
+        if area in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea):
+            return area
+        return None
+
+    def eventFilter(self, obj, ev):
+        # Ширину выбрал пользователь, если панель изменилась, пока окно было того же размера (окно меняет размер —
+        # Qt раскладывает панели до resizeEvent окна, и win_w ещё старая) и с зажатой кнопкой мыши (граница панели).
+        if (ev.type() == QEvent.Type.Resize and obj in self.docks
+                and ev.oldSize().width() > 0 and ev.oldSize().width() != ev.size().width()
+                and self.win.width() == self.win_w and time.monotonic() >= self._quiet_until
+                and QGuiApplication.mouseButtons() & Qt.MouseButton.LeftButton
+                and self._side(obj) is not None):
+            self.pref[obj.objectName()] = ev.size().width()
+        return False
+
+    def window_resized(self):
+        """Из resizeEvent главного окна (раскладка Qt уже сделана)."""
+        grew = self.win.width() > self.win_w
+        self.win_w = self.win.width()
+        if grew and not self._pending:
+            self._pending = True
+            QTimer.singleShot(0, self._fix)
+
+    def remember_current(self, only_missing=True):
+        for d in self.docks:
+            if self._side(d) is not None and (not only_missing or d.objectName() not in self.pref):
+                self.pref[d.objectName()] = d.width()
+
+    def set_pref(self, dock, width):
+        self.pref[dock.objectName()] = int(width)
+        self._quiet_until = time.monotonic() + self.FIX_QUIET
+
+    def reset(self):
+        self.pref.clear()
+
+    def saved(self):
+        return dict(self.pref)
+
+    def _fix(self):
+        self._pending = False
+        cw = self.win.centralWidget()
+        if cw is None or self.win.isMinimized() or not self.win.isVisible():
+            return
+        cols = {}                       # сторона -> (ширина сейчас, нужная ширина, панель)
+        for d in self.docks:
+            side = self._side(d)
+            want = self.pref.get(d.objectName())
+            if side is None or not want:
+                continue
+            cur, need, rep = cols.get(side, (0, 0, None))
+            cols[side] = (max(cur, d.width()), max(need, want), rep or d)
+        short = [(rep, cur, need - cur) for cur, need, rep in cols.values() if need - cur > 2]
+        if not short:
+            return
+        spare = cw.width() - max(cw.minimumWidth(), MAP_MIN_W)
+        if spare <= 2:
+            return
+        total = sum(n for _r, _c, n in short)
+        k = min(1.0, spare / total)
+        self._quiet_until = time.monotonic() + self.FIX_QUIET
+        self.win.resizeDocks([r for r, _c, _n in short], [c + int(n * k) for _r, c, n in short],
+                             Qt.Orientation.Horizontal)
 
 
 class MapFloatWindow(QWidget):
@@ -26,6 +123,7 @@ class MapFloatWindow(QWidget):
         lay.addWidget(view)
         QShortcut(QKeySequence("Esc"), self, activated=self.close)
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_full)
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=view.fit)       # карта целиком и в этом окне
 
     def toggle_full(self):
         if self.isFullScreen():
@@ -45,6 +143,7 @@ class ScreenMixin:
     def restore_layout(self):
         """Размер и положение окна, раскладка панелей — из конфига (как было при выходе). Если их нет или они
         не читаются — окно по размеру экрана и раскладка по умолчанию."""
+        self.dock_keeper = DockWidthKeeper(self, (self.chat_dock, self.panel_dock), self.cfg.get("dock_pref_w"))
         ok_geo = False
         geo = self.cfg.get("win_geometry")
         if geo:
@@ -89,9 +188,16 @@ class ScreenMixin:
         chat = max(180, min(270, int(w * 0.19)))
         panel = max(self.panel_dock.minimumWidth(), min(getattr(self, "_panel_pref_w", 400), int(w * 0.32)))
         self.resizeDocks([self.chat_dock, self.panel_dock], [chat, panel], Qt.Orientation.Horizontal)
+        keeper = getattr(self, "dock_keeper", None)
+        if keeper is not None:                    # раскладка по умолчанию — она же «удобная ширина» панелей
+            keeper.set_pref(self.chat_dock, chat)
+            keeper.set_pref(self.panel_dock, panel)
 
     def reset_layout(self):
         self.cfg.pop("dock_state", None)
+        keeper = getattr(self, "dock_keeper", None)
+        if keeper is not None:
+            keeper.reset()
         for d, area in ((self.chat_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
                         (self.panel_dock, Qt.DockWidgetArea.RightDockWidgetArea)):
             d.setFloating(False)
@@ -102,6 +208,9 @@ class ScreenMixin:
         try:
             self.cfg["win_geometry"] = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
             self.cfg["dock_state"] = base64.b64encode(bytes(self.saveState())).decode("ascii")
+            keeper = getattr(self, "dock_keeper", None)
+            if keeper is not None:
+                self.cfg["dock_pref_w"] = keeper.saved()
             save_config(self.cfg)
         except Exception:
             pass
@@ -145,7 +254,7 @@ class ScreenMixin:
         self.fs_btn = QToolButton(vp)
         self.fs_btn.setIcon(icons.icon("⛶"))
         self.fs_btn.setIconSize(QSize(18, 18))        # логические пиксели: при 150 % растр 27 px, без размытия
-        self.fs_btn.setToolTip("Карта на весь экран, в отдельное окно или на другой монитор")
+        self.fs_btn.setToolTip("Вся карта в окне (Ctrl+0), карта на весь экран, в отдельное окно или на другой монитор")
         self.fs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fs_btn.setFixedSize(34, 34)
         self.fs_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -174,6 +283,9 @@ class ScreenMixin:
     def _fill_screen_menu(self):
         m = self.fs_menu
         m.clear()
+        # раньше «показать карту целиком» было только в меню правого клика по карте и на Ctrl+0 — его не находили
+        m.addAction("⤢ Вся карта в окне (Ctrl+0)", self.view.fit)
+        m.addSeparator()
         if self.map_win is not None:
             m.addAction("↩ Вернуть карту в главное окно (Esc)", self.return_map)
             m.addSeparator()

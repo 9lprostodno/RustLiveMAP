@@ -618,7 +618,13 @@ class ConsoleWorker(_RconThread):
             return                                     # запоздавший ответ на наш прежний запрос — не событие сервера
         else:
             msg = data.get("Message")
-            self._emit_server(self._split(time.time(), str(data.get("Type") or "Generic"), msg))
+            typ = str(data.get("Type") or "Generic")
+            if typ == "Report":           # репорт F7 приходит JSON в несколько строк — одной строкой для «Новостей»
+                try:
+                    msg = json.dumps(json.loads(msg), ensure_ascii=False) if isinstance(msg, str) else msg
+                except ValueError:
+                    pass
+            self._emit_server(self._split(time.time(), typ, msg))
             if self.live_on:
                 self._live(msg)
 

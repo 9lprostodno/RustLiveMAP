@@ -272,6 +272,7 @@ class StatusMixin:
         # Зовётся и на каждый шаг прокрутки карты: ничего не делаем, если плашки уже на месте.
         vp = self.view.viewport()
         self._fit_count_label(vp.width() - 24)
+        self._fit_info_label(vp.width() - 24)
         lay = self.hud.layout()
         chips = [c for c in (self.count_label, self.info_label, self.upd_label) if not c.isHidden()]
         row = sum(c.sizeHint().width() for c in chips) + lay.spacing() * max(0, len(chips) - 1)
@@ -332,11 +333,21 @@ class StatusMixin:
             return
         pf = self.perf_stats()
         pc = "#39d353" if pf["proc"] < 60 else "#f0c040" if pf["proc"] < 200 else "#ff6b6b"
-        perf = (f" &nbsp;·&nbsp; <span style='color:{pc}'>⚡ {pf['proc']:.0f} мс</span> "
-                f"<span style='color:#999'>↓{pf['pl_kb']:.0f} КБ</span>") if self.players else ""
-        self.info_label.setText(icons.rich(
-            f"<span style='color:{v['fc']}'>🖥 {v['fps']:.0f} FPS</span> &nbsp;·&nbsp; ⏱ {fmt_uptime(v['up'])} &nbsp;·&nbsp; "
-            f"<span style='color:{v['mc']}'>🧠 {fmt_mem(v['mem'])}</span>{perf}&nbsp;", font=self.info_label.font()))
+        fps = f"<span style='color:{v['fc']}'>🖥 {v['fps']:.0f} FPS</span>"
+        up = f"⏱ {fmt_uptime(v['up'])}"
+        mem = f"<span style='color:{v['mc']}'>🧠 {fmt_mem(v['mem'])}</span>"
+        ms = f"<span style='color:{pc}'>⚡ {pf['proc']:.0f} мс</span>" if self.players else ""
+        kb = f" <span style='color:#999'>↓{pf['pl_kb']:.0f} КБ</span>" if self.players else ""
+        # от подробной плашки к короткой: в узкой карте (минимальная ширина окна, крупный масштаб Windows)
+        # берётся первая, что помещается целиком, — плашки больше не обрезаются краем карты. Всё — в подсказке.
+        variants = []
+        for parts in ((fps, up, mem, ms + kb), (fps, up, mem, ms), (fps, up, mem), (fps, mem), (fps,)):
+            t = icons.rich(" &nbsp;·&nbsp; ".join(p for p in parts if p) + "&nbsp;", font=self.info_label.font())
+            if t not in variants:
+                variants.append(t)
+        self._info_variants = variants
+        self._info_fit_key = None
+        self.info_label.setText(variants[0])
         self.info_label.show()
         self.info_label.setToolTip(
             f"{v['head']}\n{v['mem_line']}\n{v['tail']}\n"
@@ -346,7 +357,24 @@ class StatusMixin:
         self._perf_t = time.time()
         self.reposition_hud()
 
+    def _fit_info_label(self, room):
+        """Плашка FPS / аптайм / память: самый подробный вариант, который помещается в ширину карты."""
+        vs = getattr(self, "_info_variants", None)
+        if not vs or self.info_label.isHidden():
+            return
+        key = (len(vs), vs[0], room)
+        if key == getattr(self, "_info_fit_key", None):
+            return
+        self._info_fit_key = key
+        lab = self.info_label
+        for t in vs:
+            if lab.text() != t:
+                lab.setText(t)
+            if lab.sizeHint().width() <= room:
+                break
+
     def clear_server_info(self):
+        self._info_variants = None
         self._info_view = None
         self._srv_info = None
         self._mem_base = None

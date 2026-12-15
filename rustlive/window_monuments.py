@@ -40,7 +40,7 @@ class MonumentsMixin:
         self._upgrade_pending = False
         self._map_retries = 0
         self._upgrades = 0
-        self.a_monuments = icons.apply(QAction("🏷 Подписи монументов", self, checkable=True))
+        self.a_monuments = icons.menu_check(icons.apply(QAction("🏷 Подписи монументов", self, checkable=True)))
         self.a_monuments.setChecked(bool(self.cfg.get("show_monuments")))
         self.a_monuments.setToolTip("Названия монументов на карте (берутся из файла .map)")
         self.a_monuments.triggered.connect(self.toggle_monuments)

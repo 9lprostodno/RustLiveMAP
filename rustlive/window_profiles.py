@@ -77,7 +77,7 @@ class ProfilesMixin:
     def close_profile_windows(self):
         """Окна, привязанные к серверу (файлы, консоль, задания, графики), при смене сервера закрываются:
         иначе они продолжали бы работать с прежним сервером или с его закрытой базой статистики."""
-        for attr in ("files_win", "console_win", "tasks_win", "charts_win"):
+        for attr in ("files_win", "console_win", "tasks_win", "charts_win", "news_win"):
             win = getattr(self, attr, None)
             if win is None:
                 continue
@@ -122,6 +122,7 @@ class ProfilesMixin:
         self.player_heat = None
         self.chat_view.clear()
         self.clear_console()
+        self.news_reload()                               # у каждого сервера своя лента новостей
         self._search_token += 1
         self.chat_search.clear()
         self.load_chat_history()

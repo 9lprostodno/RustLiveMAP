@@ -47,7 +47,8 @@ RE_KILL = re.compile(
 RE_REPORT = re.compile(
     r"^\[PlayerReport\] (.+?)\[(\d{17})\] reported (.+?)\[(\d{17})\](?: - \"(.*)\")?\s*$")
 RE_REPORT_TYPE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
-REPORT_NAMES = {"cheat": "читы", "abusive": "оскорбления", "spam": "спам", "name": "ник"}
+REPORT_NAMES = {"cheat": "читы", "abusive": "оскорбления", "spam": "спам", "name": "ник",
+                "break_server_rules": "нарушение правил"}
 RE_DIED = re.compile(r"^(.+)\[(\d+)\] died \((.+)\)$")
 RE_JOIN = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):\d+/(\d{17})/(.*?) joined \[")
 RE_DISC = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):\d+/(\d{17})/(.*?) disconnecting: (.*)$")

@@ -132,11 +132,13 @@ class PlayerMarker(QGraphicsEllipseItem):
         self.label.setText("\n".join(lines))
 
         br = self.label.boundingRect()
-        width = max(br.width(), 54) + 8
+        # Наименьшая ширина — только под полоску HP. Без неё фон по тексту: у короткого ника (f0Nat1k) справа
+        # торчал тёмный хвост. Текст — по центру плашки.
+        width = (max(br.width(), 54) if has_bar else br.width()) + 8
         height = br.height() + 4 + (5 if has_bar else 0)
         top = self.R + 4
         self.label_bg.setRect(-width / 2, top, width, height)
-        self.label.setPos(-width / 2 + 4, top + 2)
+        self.label.setPos(-br.width() / 2, top + 2)
 
         self.hp_bg.setVisible(has_bar)
         self.hp_fill.setVisible(has_bar)

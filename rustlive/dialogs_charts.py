@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, Q
 from PySide6.QtWidgets import QButtonGroup, QDialog, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .uifit import fit_window
-from .samples import PERIODS, axis_label, bucketize, fmt_gb, fmt_int, fmt_rate, hover_time, time_ticks, value_axis
+from .samples import NONZERO, PERIODS, axis_label, bucketize, fmt_gb, fmt_int, fmt_rate, hover_time, time_ticks, value_axis
 
 LINE = QColor("#2f9bff")
 
@@ -221,7 +221,8 @@ class ServerChartsDialog(QDialog):
 
     def _summary(self, key, rows):
         """«мин … · средн … · макс …» по всем замерам за период."""
-        vs = [r[self.IDX[key]] for r in rows if r[self.IDX[key]] is not None]
+        skip0 = key in NONZERO                    # 0 у FPS/памяти/сущностей — нет данных (сервер грузился)
+        vs = [r[self.IDX[key]] for r in rows if r[self.IDX[key]] is not None and not (skip0 and not r[self.IDX[key]])]
         if not vs:
             return ""
         f = self.FMT[key]
@@ -246,8 +247,9 @@ class ServerChartsDialog(QDialog):
         last = rows[-1] if rows else None
         if last:
             _ts, pl, mx, _q, fps, ent, mem, nin, nout = last
-            vals = {"online": f"{pl} / {mx}" if mx else str(pl), "fps": f"{fps:.0f}", "mem": fmt_gb(mem),
-                    "entities": fmt_int(ent), "net_in": fmt_rate(nin), "net_out": fmt_rate(nout)}
+            vals = {"online": f"{pl} / {mx}" if mx else str(pl), "fps": f"{fps:.0f}" if fps else "—",   # None: сервер грузился
+                    "mem": fmt_gb(mem) if mem else "—", "entities": fmt_int(ent) if ent else "—",
+                    "net_in": fmt_rate(nin), "net_out": fmt_rate(nout)}
         else:
             vals = dict.fromkeys(self.cards, "—")
         for k, c in self.cards.items():
