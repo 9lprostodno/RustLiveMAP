@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget,
 )
 
+from . import icons
 from .tasks import KINDS, fmt_ts, new_task, next_run, split_cmds, when_text
 from .uifit import fit_window
 
@@ -166,13 +167,13 @@ class TasksDialog(QDialog):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._menu)
 
-        b_new = QPushButton("➕ Создать")
+        b_new = icons.apply(QPushButton("➕ Создать"))
         b_new.clicked.connect(self.create)
-        b_edit = QPushButton("✏ Изменить")
+        b_edit = icons.apply(QPushButton("✏ Изменить"))
         b_edit.clicked.connect(self.edit)
-        b_run = QPushButton("▶ Выполнить сейчас")
+        b_run = icons.apply(QPushButton("▶ Выполнить сейчас"))
         b_run.clicked.connect(self.run_now)
-        b_del = QPushButton("🗑 Удалить")
+        b_del = icons.apply(QPushButton("🗑 Удалить"))
         b_del.clicked.connect(self.delete)
         b_close = QPushButton("Закрыть")
         b_close.clicked.connect(self.accept)
@@ -297,4 +298,5 @@ class TasksDialog(QDialog):
         m.addAction("✏ Изменить", self.edit)
         m.addAction("▶ Выполнить сейчас", self.run_now)
         m.addAction("🗑 Удалить", self.delete)
+        icons.apply_menu(m)
         m.exec(self.table.viewport().mapToGlobal(pos))

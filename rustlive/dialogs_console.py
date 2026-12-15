@@ -3,6 +3,8 @@
 Сервер запущен программой (есть файл лога) — журнал читается из файла: в нём весь вывод, включая загрузку.
 Иначе строки приходят по RCON, как в панели «Консоль». Команды всегда уходят по RCON."""
 
+import os
+import re
 import time
 from collections import deque
 from PySide6.QtCore import QTimer, Qt
@@ -17,6 +19,25 @@ from .logtail import LogTail, classify, latest_log
 from .uifit import ElideLabel, fit_window
 
 MAXLINES = 5000
+RE_LOG_NAME = re.compile(r"output-(\d{8}-\d{6})\.txt$")
+
+
+def log_started(path):
+    """Время запуска сервера из имени файла лога output-YYYYMMDD-HHMMSS.txt (так его называет программа) или None."""
+    m = RE_LOG_NAME.search(os.path.basename(str(path or "")))
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def backlog_note(path):
+    t = log_started(path)
+    when = f"сервер запущен {time.strftime('%d.%m %H:%M:%S', time.localtime(t))}; " if t else ""
+    return (f"── Выше — строки, записанные в лог до открытия окна ({when}время каждой строки "
+            "Rust в лог не пишет). Дальше — новые строки со временем их появления ──")
 
 
 def fmt_up(sec):
@@ -75,6 +96,9 @@ class ServerConsoleDialog(QDialog):
         self.scroll = QCheckBox("Автопрокрутка")
         self.scroll.setChecked(True)
         b_clear = QPushButton("Очистить окно")
+        # В QDialog Enter в поле ввода нажимает первую кнопку с autoDefault: команда уходила, а окно очищалось
+        b_clear.setAutoDefault(False)
+        b_clear.setDefault(False)
         b_clear.clicked.connect(self.clear)
         self.src = ElideLabel("", elide=Qt.TextElideMode.ElideMiddle)   # длинный путь к логу не раздвигает окно
         self.src.setStyleSheet("color:#9a9aa0")
@@ -137,26 +161,33 @@ class ServerConsoleDialog(QDialog):
                     self.buf.append(it)
             self.render()
         if mode == "file":
+            backlog = False
             if path != self.tail.path:
+                # Первое открытие окна: в файле уже лежит вывод с запуска сервера. Когда случилась каждая
+                # строка, неизвестно, поэтому время у них не ставим (раньше все получали время чтения файла).
+                # Новый файл лога (сервер перезапущен, окно открыто) читаем с начала: он только что записан.
+                backlog = self._first_open
                 self.tail.open(path, from_start=not self._first_open, tail_bytes=262144)
                 self._first_open = False
                 self.src.setText(f"Источник: файл лога {path}")
-            lines = self.tail.read_new()
+            lines = [x for x in self.tail.read_new() if x.strip()]    # пустые строки лога — без строк «--:--:--»
             if lines:
-                now = time.time()
-                self.add([(now, classify(x), x) for x in lines])
+                now = None if backlog else time.time()
+                items = [(now, classify(x), x) for x in lines]
+                if backlog:
+                    items.append((None, "Info", backlog_note(path)))
+                self.add(items)
         else:
-            self.src.setText("Источник: RCON" + ("" if (self.win.chat_worker and self.win.chat_worker.isRunning())
-                                                 else " — нет подключения"))
+            self.src.setText("Источник: RCON" + ("" if self.win.console_ready() else " — нет подключения"))
         self.status.setText(status_text(self.win._srv_info))
 
-    def on_rcon_lines(self, items):
+    def on_rcon_lines(self, items, server=False):
         if self._mode == "rcon":
             self.add(items)
-        else:                                          # из файла строки уже есть; ответы на наши команды в нём могут не быть
-            rep = [it for it in items if it[1] == "Reply"]
-            if rep:
-                self.add(rep)
+        elif not server:
+            # вывод сервера уже есть в файле; свои строки программы (команды, ответы, [Mod], ошибки отправки)
+            # в нём не появятся — показываем их
+            self.add(items)
 
     # --- вывод
     def add(self, items):
@@ -201,10 +232,9 @@ class ServerConsoleDialog(QDialog):
             return
         self.inp.push(cmd)
         self.inp.clear()
-        self.add([(time.time(), "Cmd", "› " + cmd)])
-        err = self.win.run_console_command(cmd)
+        err = self.win.run_console_command(cmd)     # отправленная команда сама придёт строкой «> команда»
         if err:
-            self.add([(time.time(), "Error", err)])
+            self.add([(time.time(), "Error", f"{err}: {cmd}")])
 
     def _detach(self):
         self.timer.stop()

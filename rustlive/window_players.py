@@ -6,6 +6,7 @@ from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtWidgets import QApplication, QHeaderView, QMenu, QTableWidgetItem
 
+from . import icons
 from .config import (
     save_config,
 )
@@ -346,6 +347,8 @@ class PlayersMixin:
         menu.addAction("📋 Копировать SteamID", lambda: QApplication.clipboard().setText(sid))
         menu.addAction("🌐 Профиль в Steam",
                        lambda: QDesktopServices.openUrl(QUrl(f"https://steamcommunity.com/profiles/{sid}")))
+        self.add_moderation_menu(menu, sid, name, p is not None)
+        icons.apply_menu(menu)
         menu.exec(table.viewport().mapToGlobal(pos))
 
     def _tp_arg(self, p):
@@ -369,12 +372,12 @@ class PlayersMixin:
             sub.addAction(str(q.get("name") or q["steam_id"]), lambda q=q: self.teleport_player(p, q))
 
     def teleport_player(self, who, to):
-        if not (self.chat_worker and self.chat_worker.isRunning()):
-            self.on_console_lines([(time.time(), "Error", "Нет подключения к консоли сервера — команда не отправлена")])
-            return
         cmd = f"teleport {self._tp_arg(who)} {self._tp_arg(to)}"
+        if not self.console_ready() or self.chat_worker.send_command(cmd) is False:
+            self.on_console_lines([(time.time(), "Error", "Нет подключения к консоли сервера — команда не отправлена")])
+            self.statusBar().showMessage("Нет подключения к консоли сервера — телепорт не выполнен", 8000)
+            return
         self.on_console_lines([(time.time(), "Cmd", cmd)])
-        self.chat_worker.send_command(cmd)
 
     def center_on_sid(self, sid):
         p = self.find_player(sid)

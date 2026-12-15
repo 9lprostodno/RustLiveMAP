@@ -7,6 +7,7 @@ from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMenu, QMessageBox
 from pathlib import Path
 
+from . import icons
 from .config import (
     BASE_DIR,
     map_output,
@@ -100,7 +101,7 @@ class MapMixin:
             self._from_folder = False
             self.map_label.setText("Рисую карту из .map…")
             self.busy.show()
-            self.render_worker = MapRenderWorker(path, info[1] if info else None)
+            self.render_worker = MapRenderWorker(path, info[1] if info else None, profile_id=self.cfg.get("active_profile"))
             self.render_worker.finished_ok.connect(self.on_render_done)
             self.render_worker.failed.connect(self.on_render_failed)
             self.render_worker.start()
@@ -339,7 +340,7 @@ class MapMixin:
                 self.map_label.setText(f"📁 Архив: вайп {start} · сид {w['seed'] or 'неизвестен'}")
             else:
                 self.view.load_blank("Карта этого вайпа не сохранена\n\n"
-                                     "«🗂 Границы вайпов…» → «Загрузить карту…»")
+                                     "«Границы вайпов…» → «Загрузить карту…»")
                 self.map_label.setText(f"📁 Архив: вайп {start} · сид {w['seed'] or 'неизвестен'} · карты нет")
         self._html_cache.clear()
         self.refresh_monuments()
@@ -434,17 +435,20 @@ class MapMixin:
             save_config(self.cfg)
             self.view.set_world_size(world)
             self._from_folder = False
-            self.render_worker = MapRenderWorker(path, seed)
+            self.render_worker = MapRenderWorker(path, seed, profile_id=self.cfg.get("active_profile"))
             self.render_worker.finished_ok.connect(self.on_render_done)
         else:                                       # прошлый вайп — картинка уходит в архив, живую карту не трогаем
             dst = maps_dir() / map_file_name(world, seed or f"w{w['id']}")
-            self.render_worker = MapRenderWorker(path, seed, out_path=dst)
+            self.render_worker = MapRenderWorker(path, seed, out_path=dst, profile_id=self.cfg.get("active_profile"))
             self.render_worker.finished_ok.connect(lambda png, w=w: self._on_archive_render(png, w))
         self.render_worker.failed.connect(self.on_render_failed)
         self.render_worker.start()
 
     def _on_archive_render(self, png, w):
         self.busy.hide()
+        if self._render_is_stale(self.render_worker):
+            self._after_stale_render()
+            return
         shrink_archive(png)
         self._show_archive_map(w)
 
@@ -462,7 +466,7 @@ class MapMixin:
             box.setText(f"Один вайп идёт с {f(start)} по {f(end)} — {int((end - start) / 86400)} дн.\n\n"
                         "Вайп не длится дольше месяца (он заканчивается в первый четверг), значит, часть смен "
                         "карты программа не увидела.\nРасставить границы по первым четвергам?")
-            yes = box.addButton("📅 Предложить границы", QMessageBox.ButtonRole.AcceptRole)
+            yes = icons.apply(box.addButton("📅 Предложить границы", QMessageBox.ButtonRole.AcceptRole))
             box.addButton("Позже", QMessageBox.ButtonRole.RejectRole)
             never = box.addButton("Не спрашивать", QMessageBox.ButtonRole.DestructiveRole)
             box.exec()
@@ -571,9 +575,24 @@ class MapMixin:
         self.refresh_details()
         self.refresh_server_tab()
 
+    def _render_is_stale(self, w):
+        """Рендер запускали для другого сервера (пока рисовали, переключили профиль)."""
+        pid = getattr(w, "profile_id", None)
+        return pid is not None and pid != self.cfg.get("active_profile")
+
+    def _after_stale_render(self):
+        """Карта прежнего сервера дорисовалась в его папку; у нового сервера своя — показываем и обновляем её."""
+        self.busy.hide()
+        if self.archive_wipe is None:
+            self.load_profile_map()
+            QTimer.singleShot(500, self.auto_load_map)    # пока шёл чужой рендер, загрузка карты была пропущена
+
     def on_render_done(self, png):
         self.busy.hide()
         w = self.render_worker
+        if self._render_is_stale(w):
+            self._after_stale_render()
+            return
         if self.view.load_map(png):
             self.map_label.setText(f"Карта: {Path(self.cfg['map_path']).name}"
                                    + map_size_note(png, self.cfg["world_size"]))
@@ -584,6 +603,9 @@ class MapMixin:
 
     def on_render_failed(self, err):
         self.busy.hide()
+        if self._render_is_stale(self.render_worker):
+            self._after_stale_render()
+            return
         self.map_label.setText("Ошибка рендера")
         QMessageBox.critical(self, "Ошибка рендера карты", err)
 

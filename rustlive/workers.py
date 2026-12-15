@@ -28,8 +28,11 @@ from .config import (
 )
 from .events import (
     LIVE_MARKERS_RE,
+    is_chat_echo,
 )
 from .teams import parse_teaminfo
+from .threads import track
+from .weather import parse_weather_report
 from .updatecheck import fetch_public
 from .steamsetup import run_steps
 from .mapsource import (
@@ -56,6 +59,18 @@ from .gamedata import (
 # ПОТОКИ
 # ============================================================
 
+def rcon_ident(data):
+    """Identifier сообщения RCON. Ответ на команду несёт номер запроса (у нас всегда > 0);
+    рассылка сервера всем (консоль, чат) приходит с 0 или -1."""
+    v = data.get("Identifier") if isinstance(data, dict) else None
+    if isinstance(v, bool):
+        return 0
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
 class _RconThread(QThread):
     """Общая база: своё WebSocket-соединение + запрос команды с быстрой реакцией на stop()."""
 
@@ -64,11 +79,23 @@ class _RconThread(QThread):
         self.cfg = dict(cfg)
         self._stop = False
         self._ident = 1000
+        self._ws = None           # текущее соединение: stop() обрывает его, чтобы поток не ждал ответа
         self.last_ms = 0.0        # время последнего запроса (отправка -> ответ), мс
         self.last_bytes = 0       # размер ответа последнего запроса, байт
+        track(self)
 
     def stop(self):
+        """Просьба остановиться: флаг + обрыв сокета (ожидание ответа прерывается сразу, а не по таймауту)."""
         self._stop = True
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.abort()
+            except Exception:
+                pass
+
+    def _on_other(self, data):
+        """Сообщение, пришедшее во время ожидания ответа, но не ответ на этот запрос (рассылка сервера)."""
 
     def _sleep(self, seconds):
         end = time.time() + seconds
@@ -78,7 +105,15 @@ class _RconThread(QThread):
     def _connect(self):
         cfg = self.cfg
         url = f"ws://{cfg['rcon_host']}:{int(cfg['rcon_port'])}/{quote(str(cfg['rcon_password']), safe='')}"
-        return websocket.create_connection(url, timeout=5)
+        ws = websocket.WebSocket()
+        self._ws = ws
+        if self._stop:
+            raise ConnectionAbortedError("остановлено")
+        ws.connect(url, timeout=5)
+        if self._stop:                 # stop() пришёл во время подключения — сокет ещё не был открыт
+            self._close(ws)
+            raise ConnectionAbortedError("остановлено")
+        return ws
 
     def _query(self, ws, command, timeout=5):
         self._ident += 1
@@ -102,23 +137,28 @@ class _RconThread(QThread):
                 data = json.loads(raw)
             except Exception:
                 continue
-            if data.get("Identifier") == ident:
-                msg = data.get("Message")
-                self.last_ms = (time.perf_counter() - t_send) * 1000
-                self.last_bytes = len(raw) if isinstance(raw, (str, bytes)) else 0
-                if isinstance(msg, str):
-                    try:
-                        return json.loads(msg)
-                    except Exception:
-                        return msg
-                return msg
+            if not isinstance(data, dict):
+                continue
+            if data.get("Identifier") != ident:
+                self._on_other(data)
+                continue
+            msg = data.get("Message")
+            self.last_ms = (time.perf_counter() - t_send) * 1000
+            self.last_bytes = len(raw) if isinstance(raw, (str, bytes)) else 0
+            if isinstance(msg, str):
+                try:
+                    return json.loads(msg)
+                except Exception:
+                    return msg
+            return msg
         return None
 
-    @staticmethod
-    def _close(ws):
+    def _close(self, ws):
+        if ws is not None and ws is self._ws:
+            self._ws = None
         if ws:
             try:
-                ws.close()
+                ws.close(timeout=1)        # зависший сервер не держит поток дольше секунды
             except Exception:
                 pass
 
@@ -173,18 +213,87 @@ def fmt_mem(mb):
     return f"{mb / 1024:.1f} ГБ" if mb >= 1024 else f"{mb:.0f} МБ"
 
 
+# Сервер ещё загружает мир: строки загрузки из консоли (RCON открывается раньше, чем мир готов)
+RE_BOOT_LINE = re.compile(
+    r"^(?:\[\d+(?:[.,]\d+)?s\] |Loading Scene\b|Generating procedural map\b|Destroying \d+ old entities"
+    r"|Spawning \d+ entities from |Postprocessing \d+ entities|Initializing \d+ |\[RustNav\] Loading navmesh"
+    r"|Enforcing SpawnPopulation|Bootstrap Startup|\[Bootstrap\] (?!completed))")
+BOOT_READY = "Server startup complete"
+
+
+class BootGate:
+    """Можно ли уже спрашивать погоду. weather.report, отправленный, пока сервер грузит мир, падает на сервере
+    с NullReferenceException (видно в его логе). RCON открывается раньше мира, поэтому после подключения:
+      * видна строка «Server startup complete» — можно;
+      * видны строки загрузки мира — ждём «Server startup complete» (не дольше CAP);
+      * ничего не видно GRACE секунд — сервер уже работал до подключения, можно."""
+    GRACE = 10.0
+    CAP = 900.0
+
+    def __init__(self, now):
+        self.since = now
+        self.state = None            # None — неизвестно | "loading" | "ready"
+        self.loading_at = 0.0
+
+    def feed(self, text, now):
+        for line in str(text or "").splitlines():
+            line = line.strip()
+            if line.startswith(BOOT_READY):
+                self.state = "ready"
+            elif RE_BOOT_LINE.match(line):
+                self.state, self.loading_at = "loading", now
+
+    def failed(self, now):
+        """weather.report упал на сервере (NullReferenceException): мир ещё не готов — ждём строку готовности."""
+        self.state, self.loading_at = "loading", now
+
+    def loading(self, now):
+        return self.state == "loading" and now - self.loading_at < self.CAP
+
+    def ready(self, now):
+        if self.state == "ready":
+            return True
+        if self.state == "loading":
+            return not self.loading(now)
+        return now - self.since >= self.GRACE
+
+
 class RconWorker(_RconThread):
     """Опрос игроков (быстрый цикл), времени суток и serverinfo."""
     players_updated = Signal(list)
+    players_stale = Signal()       # сервер не ответил на запрос списка игроков — прежний список устарел
     time_updated = Signal(float)
     info_updated = Signal(dict)
+    weather_updated = Signal(dict)
     status_changed = Signal(str, bool)
 
     TIME_EVERY = 5.0
     INFO_EVERY = 12.0
+    WEATHER_EVERY = 300.0         # погода меняется медленно: раз в 5 минут
+    WEATHER_RETRY = 30.0          # сервер не ответил или ответ не разобран — повторить через 30 с, а не через 5 минут
 
-    def _fetch(self, ws):
-        return parse_players(self._query(ws, self.cfg["players_command"]))
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.boot = BootGate(time.time())
+
+    def _on_other(self, data):
+        """Рассылка консоли сервера, пришедшая между ответами: следим, загрузился ли мир."""
+        msg = data.get("Message")
+        if not isinstance(msg, str):
+            return
+        now = time.time()
+        self.boot.feed(msg, now)
+        if "NullReferenceException" in msg and "Weather.report" in (msg + str(data.get("Stacktrace") or "")):
+            self.boot.failed(now)
+
+    def _poll_players(self, ws):
+        res = self._query(ws, self.cfg["players_command"])
+        if self._stop:
+            return
+        if res is None:                # таймаут: список не стираем, окно пометит его как устаревший
+            self.players_stale.emit()
+        else:
+            self.players_updated.emit(parse_players(res))
 
     def run(self):
         cfg = self.cfg
@@ -194,20 +303,29 @@ class RconWorker(_RconThread):
                 self.status_changed.emit("Подключение...", False)
                 ws = self._connect()
                 self.status_changed.emit(f"RCON: подключено ({cfg['rcon_host']}:{cfg['rcon_port']})", True)
+                self.boot = BootGate(time.time())
                 last_time = 0.0
                 last_info = 0.0
+                last_weather = 0.0
                 while not self._stop:
-                    self.players_updated.emit(self._fetch(ws))
+                    self._poll_players(ws)
                     if time.time() - last_info >= self.INFO_EVERY:
                         last_info = time.time()
                         info = parse_serverinfo(self._query(ws, "serverinfo", timeout=5))
                         if info:
                             self.info_updated.emit(info)
-                    if time.time() - last_time >= self.TIME_EVERY:
-                        last_time = time.time()
+                    if time.time() - last_time >= self.TIME_EVERY and not self.boot.loading(time.time()):
+                        last_time = time.time()        # пока мир грузится, env.time отвечает 0 — не показываем полночь
                         h = parse_env_time(self._query(ws, "env.time", timeout=3))
                         if h is not None:
                             self.time_updated.emit(h)
+                    if time.time() - last_weather >= self.WEATHER_EVERY and self.boot.ready(time.time()):
+                        last_weather = time.time()
+                        w = parse_weather_report(self._query(ws, "weather.report", timeout=8))
+                        if w:
+                            self.weather_updated.emit(w)
+                        else:
+                            last_weather -= self.WEATHER_EVERY - self.WEATHER_RETRY
                     self._sleep(float(cfg["update_interval"]))
             except Exception as e:
                 if not self._stop:
@@ -317,6 +435,7 @@ class ChatSearchWorker(QThread):
     def __init__(self, token, folder, query, parent=None):
         super().__init__(parent)
         self.token, self.folder, self.query = token, folder, query
+        track(self)
 
     def run(self):
         res, more = search_chat_files(self.folder, self.query, 500)
@@ -327,13 +446,31 @@ class ConsoleWorker(_RconThread):
     # Одно соединение, два дела:
     #  1) игровой чат (push-сообщения RCON + опрос chat.tail как страховка);
     #  2) консольные строки сервера -> LogStore (убийства, смерти, входы/выходы, ивенты...).
+    # Что куда идёт, решает Identifier сообщения:
+    #  * номер нашего запроса chat.tail (любого из последних, не только последнего) — это чат;
+    #  * номер нашей команды из окна «Консоль» — ответ на неё;
+    #  * любой другой наш номер (> 0) — запоздавший ответ, его не разбираем (в нём может быть текст чата);
+    #  * 0 / -1 — рассылка сервера: строки консоли, только они идут в статистику.
     chat_received = Signal(list)
-    console_lines = Signal(list)       # [(время, тип, текст)] — вывод консоли сервера и ответы на команды
+    console_lines = Signal(list)       # [(время, тип, текст)] — свои строки: команды, ответы, модерация, ошибки
+    server_lines = Signal(list)        # [(время, тип, текст)] — вывод консоли сервера (рассылка RCON)
     status_changed = Signal(str)
+    link_changed = Signal(bool)        # True — подключились к консоли сервера, False — связь пропала
     host_seen = Signal(str)
+    mod_result = Signal(str, bool)     # действие модерации: (запись, отправлено ли серверу)
+
+    MOD_TTL = 10.0                     # действие модерации не отправляется позже, чем через 10 с после нажатия
+
+    # Первая неудача подряд — тихий быстрый повтор. Сервер Rust держит ограниченное число RCON-подключений
+    # с одного адреса (на живом сервере — 5), а программа при старте и переподключении открывает сразу несколько;
+    # прежние сокеты сервер освобождает не мгновенно. Одно подключение отбивалось («Invalid WebSocket Header»,
+    # 10053/10054), и в чате висела ошибка, хотя через секунду всё подключалось.
+    FIRST_RETRY = 1.5
+    RETRY = 5
 
     POLL = 3.0
     TAIL = 40
+    CHAT_IDS = 64                      # столько последних номеров запросов chat.tail помним
 
     def __init__(self, cfg, store):
         super().__init__(cfg)
@@ -341,24 +478,74 @@ class ConsoleWorker(_RconThread):
         self.chat_on = bool(cfg.get("chat_enabled", True))
         self.live_on = bool(cfg.get("live_stats", True))
         self.outbox = deque(maxlen=50)   # команды, введённые в приложении
+        self.mod_box = deque(maxlen=50)  # действия модерации: (когда нажато, запись для журнала, [команды])
+        self.connected = False           # соединение с консолью сейчас открыто (между повторами подключения — нет)
         self.cmds = {}                 # Identifier -> команда, ждём ответ
+        self.chat_ids = deque()        # номера наших запросов chat.tail (ответ на любой из них — чат)
+        self._seen_set, self._seen_q = set(), deque()
+        self._err_shown = False          # в панели чата висит «ошибка» — после подключения напишем «подключено»
         self.clog = DayLog(console_dir())
         self.chatlog = DayLog(chat_dir(), dedup=True)
 
     def send_command(self, cmd):
+        """Команда серверу. Только при открытом соединении: во время переподключения команды не копятся,
+        чтобы не выполниться потом, когда о них уже забыли. False — не принято."""
+        if not self.connected or self._stop:
+            return False
         self.outbox.append(cmd)
+        return True
+
+    def send_mod(self, note, cmds):
+        """Действие модерации: строка «[Mod] …» в журнал консоли и команды — только при живом соединении.
+        Если связь пропала (переподключение), действие не копится и не выполняется позже само: mod_result(.., False)."""
+        self.mod_box.append((time.time(), note, list(cmds)))
+
+    def _send(self, ws, cmd, now):
+        self._ident += 1
+        self.cmds[self._ident] = cmd
+        while len(self.cmds) > 200:        # ответы, которые так и не пришли, не копим бесконечно
+            self.cmds.pop(next(iter(self.cmds)))
+        ws.send(json.dumps({"Identifier": self._ident, "Message": cmd, "Stacktrace": "", "Type": 3}))
+        self._emit_console([(now, "Cmd", "> " + cmd)])
+
+    def _ask_chat(self, ws):
+        self._ident += 1
+        self.chat_ids.append(self._ident)
+        while len(self.chat_ids) > self.CHAT_IDS:
+            self.chat_ids.popleft()
+        ws.send(json.dumps({"Identifier": self._ident, "Message": f"chat.tail {self.TAIL}",
+                            "Stacktrace": "", "Type": 3}))
+
+    def _drop_stale_mod(self, now, everything=False):
+        while self.mod_box and (everything or now - self.mod_box[0][0] > self.MOD_TTL):
+            _t, note, _c = self.mod_box.popleft()
+            self._emit_console([(now, "Error", f"Нет связи с консолью сервера — не выполнено: {note}")])
+            self.mod_result.emit(note, False)
+
+    def _drop_outbox(self, now):
+        while self.outbox:
+            cmd = self.outbox.popleft()
+            self._emit_console([(now, "Error", f"Нет связи с консолью сервера — команда не отправлена: {cmd}")])
 
     @staticmethod
     def _split(ts, typ, msg):
         text = msg if isinstance(msg, str) else ("" if msg is None else json.dumps(msg, ensure_ascii=False))
         return [(ts, typ, ln.rstrip()) for ln in text.splitlines() if ln.strip()]
 
-    def _emit_console(self, items):
+    def _log(self, items):
         for ts, typ, text in items:
             prefix = "" if typ in ("Generic", "None", "", "Cmd") else f"[{typ}] "
             self.clog.write(ts, f"{time.strftime('%H:%M:%S', time.localtime(ts))} {prefix}{text}")
+
+    def _emit_console(self, items):
+        self._log(items)
         if items:
             self.console_lines.emit(items)
+
+    def _emit_server(self, items):
+        self._log(items)
+        if items:
+            self.server_lines.emit(items)
 
     def _live(self, text):
         lines = []
@@ -366,6 +553,8 @@ class ConsoleWorker(_RconThread):
             line = line.strip()
             if line[:1] == "(" and line[9:13] == ") | ":  # на случай, если префикс времени пришёл
                 line = line[13:]
+            if is_chat_echo(line):                        # «[CHAT] Ник : текст» — это чат, а не событие сервера
+                continue
             if LIVE_MARKERS_RE.search(line):
                 lines.append(line)
         if lines:
@@ -381,6 +570,8 @@ class ConsoleWorker(_RconThread):
         seed = self._last_int(self._query(ws, "server.seed", timeout=4))
         world = self._last_int(self._query(ws, "server.worldsize", timeout=4))
         host = self._query(ws, "server.hostname", timeout=4)
+        if self._stop:
+            return
         if seed is not None:
             self.store.note_seed(time.time(), seed, world, live=True)
         if host is not None:
@@ -390,48 +581,77 @@ class ConsoleWorker(_RconThread):
             if h:
                 self.host_seen.emit(h)
 
+    def _fresh(self, entries):
+        out = []
+        for e in entries:
+            k = e["key"]
+            if k in self._seen_set:
+                continue
+            self._seen_set.add(k)
+            self._seen_q.append(k)
+            if len(self._seen_q) > 3000:
+                self._seen_set.discard(self._seen_q.popleft())
+            out.append(e)
+        out.sort(key=lambda e: e["time"])
+        return out
+
+    def _on_other(self, data):
+        """Сообщение, пришедшее во время запросов рукопожатия (server.seed и др.), — разбираем как обычно."""
+        self._dispatch(data)
+
+    def _dispatch(self, data):
+        ident = rcon_ident(data)
+        if ident in self.chat_ids or str(data.get("Type")) == "Chat":
+            if ident in self.chat_ids:
+                self.chat_ids.remove(ident)
+            if self.chat_on:
+                new = self._fresh(parse_chat(data.get("Message")))
+                for e in new:
+                    self.chatlog.write(e["time"], chat_file_line(e))
+                if new:
+                    self.chat_received.emit(new)
+        elif ident in self.cmds:                       # ответ на нашу команду
+            self.cmds.pop(ident)
+            items = self._split(time.time(), "Reply", data.get("Message"))
+            self._emit_console(items or [(time.time(), "Reply", "(пустой ответ)")])
+        elif ident > 0:
+            return                                     # запоздавший ответ на наш прежний запрос — не событие сервера
+        else:
+            msg = data.get("Message")
+            self._emit_server(self._split(time.time(), str(data.get("Type") or "Generic"), msg))
+            if self.live_on:
+                self._live(msg)
+
     def run(self):
         self._ident = 9000
-        seen_set, seen_q = set(), deque()
-
-        def fresh(entries):
-            out = []
-            for e in entries:
-                k = e["key"]
-                if k in seen_set:
-                    continue
-                seen_set.add(k)
-                seen_q.append(k)
-                if len(seen_q) > 3000:
-                    seen_set.discard(seen_q.popleft())
-                out.append(e)
-            out.sort(key=lambda e: e["time"])
-            return out
-
+        fails = 0
         while not self._stop:
             ws = None
             try:
                 ws = self._connect()
+                fails = 0
+                self.connected = True
+                self.link_changed.emit(True)
+                if self._err_shown:
+                    self._err_shown = False
+                    self.status_changed.emit("Консоль/чат: подключено")
                 if self.live_on:
                     self._handshake(ws)
-                pending = None
                 last_poll = 0.0
                 while not self._stop:
                     now = time.time()
+                    self._drop_stale_mod(now)
+                    while self.mod_box:
+                        _t, note, cmds = self.mod_box.popleft()
+                        self._emit_console([(now, "Mod", note)])
+                        for cmd in cmds:
+                            self._send(ws, cmd, now)
+                        self.mod_result.emit(note, True)
                     while self.outbox:          # команды из окна «Консоль»
-                        cmd = self.outbox.popleft()
-                        self._ident += 1
-                        self.cmds[self._ident] = cmd
-                        while len(self.cmds) > 200:        # ответы, которые так и не пришли, не копим бесконечно
-                            self.cmds.pop(next(iter(self.cmds)))
-                        ws.send(json.dumps({"Identifier": self._ident, "Message": cmd, "Stacktrace": "", "Type": 3}))
-                        self._emit_console([(now, "Cmd", "> " + cmd)])
+                        self._send(ws, self.outbox.popleft(), now)
                     if self.chat_on and now - last_poll >= self.POLL:
                         last_poll = now
-                        self._ident += 1
-                        pending = self._ident
-                        ws.send(json.dumps({"Identifier": pending, "Message": f"chat.tail {self.TAIL}",
-                                            "Stacktrace": "", "Type": 3}))
+                        self._ask_chat(ws)
                     try:
                         ws.settimeout(0.5)
                         raw = ws.recv()
@@ -443,32 +663,31 @@ class ConsoleWorker(_RconThread):
                         data = json.loads(raw)
                     except Exception:
                         continue
-                    if not isinstance(data, dict):
-                        continue
-                    is_chat = ((pending is not None and data.get("Identifier") == pending)
-                               or str(data.get("Type")) == "Chat")
-                    if is_chat:
-                        if self.chat_on:
-                            new = fresh(parse_chat(data.get("Message")))
-                            for e in new:
-                                self.chatlog.write(e["time"], chat_file_line(e))
-                            if new:
-                                self.chat_received.emit(new)
-                    elif data.get("Identifier") in self.cmds:       # ответ на нашу команду
-                        self.cmds.pop(data.get("Identifier"))
-                        items = self._split(time.time(), "Reply", data.get("Message"))
-                        self._emit_console(items or [(time.time(), "Reply", "(пустой ответ)")])
-                    else:
-                        msg = data.get("Message")
-                        self._emit_console(self._split(time.time(), str(data.get("Type") or "Generic"), msg))
-                        if self.live_on:
-                            self._live(msg)
+                    if isinstance(data, dict):
+                        self._dispatch(data)
             except Exception as e:
+                was = self.connected
+                self.connected = False
+                if was:
+                    self.link_changed.emit(False)
+                now = time.time()
+                self._drop_stale_mod(now, everything=True)    # связь пропала — ничего не выполнять потом
+                self._drop_outbox(now)
                 if not self._stop:
-                    self.status_changed.emit(f"Консоль/чат: ошибка ({e}). Повтор через 5с")
-                    self._sleep(5)
+                    fails += 1
+                    if fails == 1:
+                        self._sleep(self.FIRST_RETRY)
+                    else:
+                        self._err_shown = True
+                        self.status_changed.emit(f"Консоль/чат: ошибка ({e}). Повтор через {self.RETRY}с")
+                        self._sleep(self.RETRY)
             finally:
+                if self.connected:
+                    self.connected = False
+                    self.link_changed.emit(False)
+                self.chat_ids.clear()
                 self._close(ws)
+        self._drop_outbox(time.time())
         self.clog.close()
         self.chatlog.close()
 
@@ -590,11 +809,14 @@ class MapSourceWorker(QThread):
         super().__init__()
         self.cfg = dict(cfg)
         self.seed = seed
+        self.profile_id = self.cfg.get("active_profile")
+        self.dst_dir = mapsrc_dir()      # папка профиля — на момент запуска: смена сервера во время работы не путает
+        track(self)
 
     def run(self):
         try:
             info = {}
-            path = fetch_map(self.cfg, mapsrc_dir(), self.seed, self.status.emit, info, strict=bool(self.seed))
+            path = fetch_map(self.cfg, self.dst_dir, self.seed, self.status.emit, info, strict=bool(self.seed))
             if info.get("host_fp"):
                 self.hostkey.emit(info["host_fp"])
             self.done.emit(str(path))
@@ -609,17 +831,23 @@ class MapRenderWorker(QThread):
     finished_ok = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, map_path, seed=None, out_path=None):
+    def __init__(self, map_path, seed=None, out_path=None, profile_id=None):
         super().__init__()
         self.map_path = Path(map_path)
         self.seed = seed
-        self.out_path = Path(out_path) if out_path else None     # None — текущая карта профиля
+        # Все пути — на момент запуска: если во время рендера переключили сервер, картинка и монументы
+        # всё равно попадут в папку того сервера, для которого рисовали, а не в папку нового.
+        self.out_path = Path(out_path) if out_path else map_output()     # по умолчанию — текущая карта профиля
+        self.render_dir = render_dir()
+        self.maps_dir = maps_dir()
+        self.profile_id = profile_id
+        track(self)
 
     def run(self):
         try:
             from rustmap_parser import ExportConfig, ExportOptions, RustMapExporter, TerrainOptions
 
-            RENDER_DIR = render_dir()
+            RENDER_DIR = self.render_dir
             RENDER_DIR.mkdir(parents=True, exist_ok=True)
             config = ExportConfig(
                 map_path=self.map_path,
@@ -632,7 +860,7 @@ class MapRenderWorker(QThread):
             generated = Path(result.full_map_image)
             if not generated.exists():
                 raise FileNotFoundError(f"Результат рендера не найден: {generated}")
-            out = self.out_path or map_output()
+            out = self.out_path
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(generated, out)
             self._save_monuments(result)
@@ -651,7 +879,7 @@ class MapRenderWorker(QThread):
             world = data["world"] or (info[0] if info else 0)
             seed = self.seed or (info[1] if info else None)
             if world and seed:
-                save_monuments(maps_dir() / monuments_file_name(world, seed), data)
+                save_monuments(self.maps_dir / monuments_file_name(world, seed), data)
         except Exception as e:
             log_error(f"Монументы из .map: {e}")
 
@@ -663,6 +891,7 @@ class UpdateWorker(QThread):
     def __init__(self, url):
         super().__init__()
         self.url = url
+        track(self)
 
     def run(self):
         try:
@@ -682,6 +911,7 @@ class SteamWorker(QThread):
         super().__init__()
         self.steps = steps
         self._stop = False
+        track(self)
 
     def stop(self):
         self._stop = True

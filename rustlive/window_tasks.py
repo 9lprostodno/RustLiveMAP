@@ -41,15 +41,17 @@ class TasksMixin:
     def run_task(self, t, manual=False):
         now = time.time()
         label = f"Задание «{t['cmds'][:40]}»"
-        if not (self.chat_worker and self.chat_worker.isRunning()):
+        if not self.console_ready():
             self.on_console_lines([(now, "Error", f"{label}: нет подключения к консоли сервера — не выполнено")])
             if t.get("kind") == "once" and not manual:
                 t["done"], t["status"] = True, "не выполнено (нет связи)"
                 self.save_tasks()
             return False
         for cmd in expand_cmds(t["cmds"], len(self.players)):
+            if self.chat_worker.send_command(cmd) is False:      # связь пропала прямо сейчас
+                self.on_console_lines([(now, "Error", f"{label}: связь с консолью пропала — «{cmd}» не отправлено")])
+                continue
             self.on_console_lines([(now, "Cmd", f"[Задание] {cmd}")])
-            self.chat_worker.send_command(cmd)
         t["last"] = now
         if t.get("kind") == "once" and not manual:
             t["done"], t["status"] = True, "выполнено " + time.strftime("%d.%m %H:%M", time.localtime(now))

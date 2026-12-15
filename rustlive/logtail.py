@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections import deque
 
 CHUNK = 1024 * 1024
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -26,13 +27,17 @@ class LogTail:
         self.pos = 0
         self.carry = b""
         self.size_seen = 0
-        self._last_plain = None
+        self._reset_pairs()
         if path:
             self.open(path, from_start, tail_bytes)
+
+    def _reset_pairs(self):
+        self._plain, self._color, self._recent = {}, {}, deque()
 
     def open(self, path, from_start=True, tail_bytes=65536):
         self.path = str(path)
         self.carry = b""
+        self._reset_pairs()
         self.size_seen = 0
         try:
             size = os.path.getsize(self.path)
@@ -51,6 +56,7 @@ class LogTail:
             return []
         if size < self.pos:                                      # файл перезаписан
             self.pos, self.carry, self._skip_partial = 0, b"", False
+            self._reset_pairs()
         if size == self.pos:
             return []
         try:
@@ -70,18 +76,34 @@ class LogTail:
             self._skip_partial = False
         return self._clean([p.rstrip(b"\r").decode("utf-8", "replace") for p in parts])
 
+    # Rust пишет почти каждую строку в лог дважды: обычную и копию с цветовыми кодами (ESC[37m…). Копии идут
+    # не обязательно сразу за оригиналом — бывает пачкой после нескольких строк, бывает раньше оригинала,
+    # а у части строк копии нет совсем. Поэтому пара ищется в окне последних строк, а не только соседняя.
+    PAIR_WINDOW = 400
+
     def _clean(self, lines):
-        """Rust пишет каждую строку дважды: обычную и с цветовыми кодами (ESC[37m…). Коды убираем, повтор отбрасываем."""
+        """Коды цвета убираем; цветную копию строки, у которой уже есть обычная (или наоборот), отбрасываем."""
         out = []
         for ln in lines:
-            if "\x1b" in ln:
-                plain = ANSI.sub("", ln)
-                if plain == self._last_plain:                    # цветная копия только что выведенной строки
-                    self._last_plain = None
-                    continue
-                ln = plain
-            self._last_plain = ln
-            out.append(ln)
+            colored = "\x1b" in ln
+            text = ANSI.sub("", ln) if colored else ln
+            other = self._plain if colored else self._color
+            if other.get(text, 0) > 0:                   # пара найдена: это повтор уже показанной строки
+                other[text] -= 1
+                if not other[text]:
+                    del other[text]
+                continue
+            mine = self._color if colored else self._plain
+            mine[text] = mine.get(text, 0) + 1
+            self._recent.append((colored, text))
+            if len(self._recent) > self.PAIR_WINDOW:     # старая строка без пары — пару ей больше не ищем
+                c, t = self._recent.popleft()
+                d = self._color if c else self._plain
+                if d.get(t, 0) > 0:
+                    d[t] -= 1
+                    if not d[t]:
+                        del d[t]
+            out.append(text)
         return out
 
 

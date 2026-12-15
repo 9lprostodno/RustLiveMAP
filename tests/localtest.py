@@ -82,6 +82,30 @@ assert L.classify("NullReferenceException at x") == "Error" and L.classify("[EAC
 assert L.latest_log(str(d)).endswith("output-2.txt") and L.latest_log(str(d / "nope")) is None
 print("LOGTAIL OK")
 
+# ---------- строка состояния консоли
+import rustlive.dialogs_console as DC
+info = {"Players": 3, "MaxPlayers": 200, "Joining": 2, "Hostname": "[SPB] Main", "Framerate": 227, "Uptime": 8 * 3600 + 3000,
+        "EntityCount": 77111, "NetworkIn": 6144, "NetworkOut": 9300}
+tx = DC.status_text(info, 1795180000)
+assert "[3+2/200]" in tx and "8ч50м" in tx and "77111 ents" in tx and "↓6 КБ/с" in tx, tx
+assert "Нет данных" in DC.status_text(None) and DC.fmt_up(65) == "1м05с" and DC.fmt_up("x") == "—"
+print("CONSOLE STATUS OK")
+
+# ---------- ANSI-коды и дубли строк Rust
+lf = Path(tempfile.mkdtemp()) / "o.txt"
+lf.write_bytes("Missing X\n\x1b[93mMissing X\x1b[0m\nplain\n\x1b[37m  done.\x1b[0m\nreal colored only\x1b[0m\n".encode())
+lt = L.LogTail(str(lf), from_start=True)
+got = lt.read_new()
+assert got == ["Missing X", "plain", "  done.", "real colored only"], got
+assert "server.tickrate" not in S.build_args({"server.tickrate": "30"}, "pw")
+print("ANSI OK")
+
+if os.name == "nt":
+    # Дальше нужен запущенный процесс, а поддельный RustDedicated здесь — sh-скрипт: Windows его не запустит
+    # (WinError 216). Эти части проверяются на Linux (CI).
+    print("LOCALSERVER/LOCAL WINDOW/AUTORESTART/UPDATE/MAPWATCH: пропущено на Windows")
+    sys.exit(0)
+
 # ---------- процесс (поддельный RustDedicated: скрипт, который пишет аргументы в лог и спит)
 root = Path(tempfile.mkdtemp()); data = Path(tempfile.mkdtemp())
 assert LS.find_exe_dir(root) is None
@@ -133,6 +157,7 @@ class Act:
     def setEnabled(s, v): s.en = v
     def setVisible(s, v): s.vis = v
     def setToolTip(s, t): s.tip = t
+    def setIcon(s, i): s.icon = i
 class Chat:
     def __init__(s): s.sent = []
     def isRunning(s): return True
@@ -147,6 +172,7 @@ class Win(WL.LocalServerMixin):
     def run_console_command(s, c):
         if s.chat_worker is None: return "Нет подключения"
         s.chat_worker.send_command(c)
+    def console_ready(s): return bool(s.chat_worker and s.chat_worker.isRunning())
     def start_rcon(s): s.started_rcon = True
     def stop_rcon(s): s.rcon = None; s.rcon_stopped = True
     class _L:
@@ -244,14 +270,6 @@ w.ls_autostart_run()                                                          # 
 die(w)
 print("AUTORESTART OK")
 
-# ---------- строка состояния консоли
-info = {"Players": 3, "MaxPlayers": 200, "Joining": 2, "Hostname": "[SPB] Main", "Framerate": 227, "Uptime": 8 * 3600 + 3000,
-        "EntityCount": 77111, "NetworkIn": 6144, "NetworkOut": 9300}
-tx = DC.status_text(info, 1795180000)
-assert "[3+2/200]" in tx and "8ч50м" in tx and "77111 ents" in tx and "↓6 КБ/с" in tx, tx
-assert "Нет данных" in DC.status_text(None) and DC.fmt_up(65) == "1м05с" and DC.fmt_up("x") == "—"
-print("CONSOLE STATUS OK")
-
 # ---------- обновление перед запуском
 class Sig:
     def __init__(s): s.f = []
@@ -280,15 +298,6 @@ w.start_local_server(); w.toggle_local_server(); assert FW.last.stopped         
 FW.last.done.emit(False, "Отменено"); assert not w.ls_state() and w._ls_phase is None and "отменено" in w.say()[-1]
 cfg["ls_steamcmd"] = "/no/such"; w.start_local_server(); assert w.ls_state() and any("steamcmd не найден" in x for x in w.say()); die(w)
 print("UPDATE BEFORE LAUNCH OK")
-
-# ---------- ANSI-коды и дубли строк Rust
-lf = Path(tempfile.mkdtemp()) / "o.txt"
-lf.write_bytes("Missing X\n\x1b[93mMissing X\x1b[0m\nplain\n\x1b[37m  done.\x1b[0m\nreal colored only\x1b[0m\n".encode())
-lt = L.LogTail(str(lf), from_start=True)
-got = lt.read_new()
-assert got == ["Missing X", "plain", "  done.", "real colored only"], got
-assert "server.tickrate" not in S.build_args({"server.tickrate": "30"}, "pw")
-print("ANSI OK")
 
 # ---------- карта после запуска
 import rustlive.window_localserver as WL2

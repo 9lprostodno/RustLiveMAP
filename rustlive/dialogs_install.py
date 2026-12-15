@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QVBoxLayout,
 )
 
+from . import icons
 from . import steamsetup as SS
 from .workers import SteamWorker
 
@@ -114,7 +115,9 @@ class InstallServerDialog(QDialog):
         dots = "." * (self._frame % 4)
         took = SS.fmt_elapsed(time.time() - self._t_start)
         extra = f"\n{self._pct_txt}" if self._pct_txt else ""
-        self.stat.setText(f"⏳ Идёт установка{dots:<3} прошло {took}. Не закрывайте окно — это может занять несколько минут.{extra}")
+        dots = dots.ljust(3, "\u00a0")      # неразрывные пробелы: в разметке обычные схлопнутся и текст запрыгает
+        self.stat.setText(icons.rich(f"⏳ Идёт установка{dots} прошло {took}. Не закрывайте окно — это может занять "
+                                     f"несколько минут.{extra}", font=self.stat.font(), escape=True))
 
     def on_done(self, ok, text):
         self.worker = None

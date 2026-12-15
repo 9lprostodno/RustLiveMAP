@@ -6,6 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QLabel, QWidget
 
+from . import icons
 from .gamedata import (
     GRID_CELL,
     col_letters,
@@ -190,6 +191,8 @@ class BaseMarker(QGraphicsPathItem):
 
 class EventBadge(QGraphicsEllipseItem):
     """Значок убийства/смерти на карте; event_idx — номер события в списке игрока."""
+    ICON = 14                                   # размер цветного значка внутри кружка, логические пиксели
+
     def __init__(self, event_idx):
         super().__init__(-11, -11, 22, 22)
         self.event_idx = event_idx
@@ -683,8 +686,8 @@ class MapView(QGraphicsView):
         old = {}
         for it in self.event_items:
             old.setdefault(it.mark_key, []).append(it)
-        font = None
         items = []
+        dpr = self.viewport().devicePixelRatioF()     # значок не масштабируется с картой: растр сразу под экран
         for x, z, glyph, color, tip, idx in marks:
             mk = (x, z, glyph, color, tip)
             same = old.get(mk)
@@ -693,8 +696,6 @@ class MapView(QGraphicsView):
                 badge.event_idx = idx
                 items.append(badge)
                 continue
-            if font is None:
-                font = QFont("Arial", 10)
             badge = EventBadge(idx)
             badge.mark_key = mk
             badge.setBrush(QBrush(QColor(20, 20, 24, 230)))
@@ -703,11 +704,17 @@ class MapView(QGraphicsView):
             badge.setZValue(20)
             badge.setToolTip(tip)
             badge.setPos(self.world_to_scene(x, z))
-            txt = QGraphicsSimpleTextItem(glyph, badge)
-            txt.setFont(font)
-            txt.setBrush(QBrush(QColor(color)))
-            br = txt.boundingRect()
-            txt.setPos(-br.width() / 2, -br.height() / 2)
+            pm = icons.pixmap(glyph, EventBadge.ICON, dpr)
+            if not pm.isNull():                       # цветной значок (цвет события — у обводки)
+                pic = QGraphicsPixmapItem(pm, badge)
+                pic.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+                pic.setPos(-EventBadge.ICON / 2, -EventBadge.ICON / 2)
+            else:
+                txt = QGraphicsSimpleTextItem(glyph, badge)
+                txt.setFont(QFont("Arial", 10))
+                txt.setBrush(QBrush(QColor(color)))
+                br = txt.boundingRect()
+                txt.setPos(-br.width() / 2, -br.height() / 2)
             cache_item(badge)
             self._scene.addItem(badge)
             items.append(badge)
@@ -721,7 +728,7 @@ class MapView(QGraphicsView):
         self.centerOn(self.world_to_scene(x, z))
 
     EMPTY_TEXT = ("Карта не загружена\n\n"
-                  "Нажмите «🗺 Карта» → «Обновить карту»\n"
+                  "Нажмите «Карта» → «Обновить карту»\n"
                   "или загрузите файл .map / png")
 
     def drawForeground(self, painter, rect):

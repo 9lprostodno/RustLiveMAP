@@ -13,8 +13,33 @@ from collections import namedtuple
 # строки консоли без этих подстрок пропускаются сразу
 LIVE_MARKERS = (" was killed by ", " died (", " joined [", " joined from ip ", " disconnecting: ",
                 " has spawned", "[event] ", "Saved ", "Kicking ", "Server startup complete",
-                "BradleyAPC Spawned", "proceduralmap.", "[PlayerReport] ")
+                "BradleyAPC Spawned", "proceduralmap.", "Generating procedural map", "[PlayerReport] ")
 LIVE_MARKERS_RE = re.compile("|".join(re.escape(m) for m in LIVE_MARKERS))
+
+# Эхо чата в консоли сервера: «[CHAT] Ник : текст», «[Team] Ник : текст». Текст в них пишет игрок —
+# в статистику такие строки не идут, иначе фраза «...[7656…] was killed by ...» в чате стала бы убийством.
+RE_CHAT_ECHO = re.compile(r"^\s*\[(?:chat|team|team chat|global|local|cards|clan)\]", re.IGNORECASE)
+
+
+def is_chat_echo(line):
+    return bool(RE_CHAT_ECHO.match(str(line or "")))
+
+
+# Сид карты — только из системных строк сервера, целиком по их формату (не «где-нибудь в строке»):
+#   [RustNav] Loading navmesh from path: server/<identity>/proceduralmap.3500.1371080787.291.navmesh (…)
+#   Generating procedural map of size 3500 with seed 1371080787
+# Строки игроков (чат, ники в убийствах и входах) начинаются иначе, а строки вроде
+# «[Rust.MapCache] Map uploaded … proceduralmap.3500.1796324820647.291_….map» — не про сид сервера.
+RE_SEED_NAVMESH = re.compile(
+    r"^\[RustNav\] Loading navmesh from path: (?:\S*[/\\])?proceduralmap\.(\d+)\.(-?\d+)\.\d+\.navmesh\b")
+RE_SEED_GEN = re.compile(r"^Generating procedural map of size (\d+) with seed (-?\d+)\s*$")
+
+
+def parse_seed_line(line):
+    """Системная строка сервера с сидом карты -> (размер мира, сид как строка) или None."""
+    s = str(line or "").strip()
+    m = RE_SEED_NAVMESH.match(s) or RE_SEED_GEN.match(s)
+    return (int(m.group(1)), m.group(2)) if m else None
 
 RE_KILL = re.compile(
     r"^(.+)\[(\d+)\] was killed by (.+?)"
@@ -144,7 +169,6 @@ def new_player():
 # ХРАНИЛИЩЕ СТАТИСТИКИ (SQLite, отдельная БД на каждый профиль сервера)
 # ============================================================
 
-RE_SEED = re.compile(r"proceduralmap\.(\d+)\.(-?\d+)\.\d+\.navmesh")
 DB_SCHEMA = 6
 BACKUPS_KEEP = 7
 
@@ -177,6 +201,8 @@ def parse_line(msg):
     a — «главный» игрок (жертва / вошедший), b — второй (убийца); a_name/b_name — их ники.
     cat — кто убил игрока: player | suicide | npc | entity | animal | env; pve — игрок убил NPC/животное.
     cause — подпись причины (тип NPC, среда, причина выхода/кика, тип ивента)."""
+    if is_chat_echo(msg):
+        return None
     if msg.startswith("[PlayerReport] "):
         m = RE_REPORT.match(msg)
         if not m:

@@ -2,10 +2,11 @@
 
 import base64
 
-from PySide6.QtCore import QPoint, QTimer, Qt, Signal
+from PySide6.QtCore import QPoint, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QMenu, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
+from . import icons
 from .config import save_config
 from .uifit import FRAME_H, avail_rect, keep_on_screen
 
@@ -132,7 +133,8 @@ class ScreenMixin:
         self.map_lay.addWidget(self.view)
         self.map_box.setMinimumSize(MAP_MIN_W, MAP_MIN_H)
         self.setCentralWidget(self.map_box)
-        self.map_ph = QLabel("Карта открыта в отдельном окне.\nВернуть: Esc в том окне или кнопка ⛶ на карте.")
+        self.map_ph = QLabel(icons.rich("Карта открыта в отдельном окне.\nВернуть: Esc в том окне или кнопка ⛶ на карте.",
+                                         px=18, escape=True))
         self.map_ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.map_ph.setStyleSheet("color:#888;font-size:14px")
         self.map_ph.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -141,7 +143,8 @@ class ScreenMixin:
         self.map_lay.addWidget(self.map_ph)
         vp = self.view.viewport()
         self.fs_btn = QToolButton(vp)
-        self.fs_btn.setText("⛶")
+        self.fs_btn.setIcon(icons.icon("⛶"))
+        self.fs_btn.setIconSize(QSize(18, 18))        # логические пиксели: при 150 % растр 27 px, без размытия
         self.fs_btn.setToolTip("Карта на весь экран, в отдельное окно или на другой монитор")
         self.fs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fs_btn.setFixedSize(34, 34)
@@ -190,6 +193,7 @@ class ScreenMixin:
             for i, s in enumerate(scr, 1):
                 g = s.geometry()
                 m.addAction(f"🗗 Окно на мониторе {i}", lambda s=s: self.detach_map(False, s))
+        icons.apply_menu(m)
 
     def detach_map(self, full, screen):
         """Переносит карту в отдельное окно (на весь экран выбранного монитора или обычным окном)."""
