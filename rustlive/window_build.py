@@ -158,10 +158,12 @@ class BuildMixin:
         self.a_players.setChecked(bool(self.cfg.get("show_players", True)))
         self.a_players.setToolTip("Показывать игроков на карте. Выключено — позиции всё равно копятся для Heatmap\n"
                                   "(удобно для скриншотов Heatmap без маркеров).")
-        self.a_names = QAction("Имена", self, checkable=True)
+        # «Имена» и «HP» живут только в меню кнопки «Игроки»: флажок во весь размер значка, как в «Событиях»
+        # (обычная галочка стиля Fusion в тёмной теме почти не видна)
+        self.a_names = icons.menu_check(QAction("Имена", self, checkable=True))
         self.a_names.setToolTip("Подписи с никами игроков")
         self.a_names.setChecked(bool(self.cfg["show_names"]))
-        self.a_hp = QAction("HP", self, checkable=True)
+        self.a_hp = icons.menu_check(QAction("HP", self, checkable=True))
         self.a_hp.setToolTip("Полоска здоровья у игрока")
         self.a_hp.setChecked(bool(self.cfg["show_hp"]))
         self.a_bases = icons.apply(QAction("🏠 Базы", self, checkable=True))
