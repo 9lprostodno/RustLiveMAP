@@ -59,6 +59,7 @@ from .window_teams import (
     TeamsMixin,
 )
 from .window_moderation import ModerationMixin
+from .window_news import NewsMixin
 from .window_status import (
     StatusMixin,
 )
@@ -66,7 +67,7 @@ from . import threads
 from .threads import Graveyard
 
 
-class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
+class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin, ProfilesMixin, CardsMixin, ChatMixin, BuildMixin, ScreenMixin, MonumentsMixin, TeamsMixin, TasksMixin, NewsMixin, UpdateMixin, LocalServerMixin, TrayMixin, FirstRunMixin, ChartsMixin, QMainWindow):
     wipe_changed = Signal(int, str, int)   # из потока консоли -> в UI
     db_ready = Signal(str)                 # фоновое чтение статистики готово ("summary" | "all") -> в UI
 
@@ -136,6 +137,7 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
         self.setup_map_screen()
         self.setup_monuments()
         self.setup_tasks()
+        self.setup_news()
         self.setup_update()
         self.setup_localserver()
         self.setup_tray()
@@ -159,6 +161,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.schedule_toolbar_adapt()        # узкое окно — подписи кнопок сжимаются до значков
+        keeper = getattr(self, "dock_keeper", None)
+        if keeper is not None:               # окно стало шире — панели возвращаются к прежней ширине
+            keeper.window_resized()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -166,6 +171,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
             self._shown_once = True
             QTimer.singleShot(0, self.adapt_toolbar)
             QTimer.singleShot(0, self.ensure_on_screen)     # панели, сохранённые на отключённом мониторе
+            keeper = getattr(self, "dock_keeper", None)
+            if keeper is not None:           # ширина панелей при первом запуске v8 (раньше её не запоминали)
+                QTimer.singleShot(800, keeper.remember_current)
         else:
             self.schedule_toolbar_adapt()
 
@@ -193,7 +201,7 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
         self._exit_started = True
         self.save_layout()
         self.return_map()
-        for attr in ("files_win", "charts_win", "console_win", "tasks_win"):
+        for attr in ("files_win", "charts_win", "console_win", "tasks_win", "news_win"):
             win = getattr(self, attr, None)
             if win is not None:
                 try:

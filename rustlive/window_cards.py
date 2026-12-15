@@ -43,7 +43,9 @@ class CardsMixin:
             vals = [n for _t, n in ents]
             t0 = time.strftime("%d.%m %H:%M", time.localtime(ents[0][0]))
             parts.append(
-                "<h4 style='margin:10px 0 2px 0'>Нагрузка: сущностей в мире</h4>"
+                # число из строк «Saved N ents» — сохраняемые сущности; в «Графиках» и строке состояния другое число:
+                # EntityCount из serverinfo (все сущности, ~на треть больше). Одна подпись на оба путала.
+                "<h4 style='margin:10px 0 2px 0'>Нагрузка: сущностей в сохранении</h4>"
                 f"<p style='font-family:Consolas,monospace;margin:0'>{sparkline(vals[-40:])}</p>"
                 f"<p style='{gray};margin:0'>сейчас {vals[-1]:,} · пик {max(vals):,} · мин {min(vals):,} "
                 f"(по записям сохранений с {t0})</p>")

@@ -23,4 +23,17 @@ class D(C.ServerChartsDialog):
 d = D(); d.FMT = C.ServerChartsDialog.FMT
 txt = d._summary("online", rows); assert txt.startswith("мин 3") and "макс 7" in txt, txt
 assert d._summary("mem", rows).count("4.3 GB") == 3 and d._summary("net_in", []) == ""
+# замер во время перезапуска сервера: FPS/память/сущности = 0 (старые записи) или None (новые) — не «мин 0»
+boot = [(now - 400, 0, 200, 0, 0.0, 0, 0.0, 0.0, 0.0), (now - 350, 0, 200, 0, None, None, None, 0.0, 0.0)]
+assert d._summary("mem", rows + boot).startswith("мин 4.3 GB"), d._summary("mem", rows + boot)
+assert d._summary("fps", rows + boot).startswith("мин 200") and d._summary("entities", rows + boot).startswith("мин " + S.fmt_int(80000))
+assert d._summary("online", rows + boot).startswith("мин 0")                                 # онлайн 0 — настоящее значение
+assert S.bucketize(boot + rows, "mem", now - 600, now, 1) == [4400.0]
+assert S.bucketize(boot, "fps", now - 600, now, 1) == [None] and S.bucketize(boot, "net_in", now - 600, now, 1) == [0.0]
+class DB:
+    def __init__(s): s.got = []
+    def execute(s, q, a=()): s.got.append(a); return s
+import threading
+st = S.SamplesStore(); st.db, st.lock = DB(), threading.Lock()
+st.add_sample(now, 0, 200, 0, 0, 0, 0, 0, 0); assert st.db.got[0][4:7] == (None, None, None), st.db.got   # [0] — INSERT; в начале часа следом идёт DELETE старого
 print("CHARTS OK")

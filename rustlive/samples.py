@@ -11,6 +11,14 @@ SAMPLES_SQL = """
 SAMPLE_EVERY = 60          # сек между записями
 KEEP_DAYS = 120            # старше — удаляется
 FIELDS = ("players", "maxp", "queued", "fps", "entities", "mem", "net_in", "net_out")
+# У работающего сервера FPS, память и число сущностей не бывают нулевыми: 0 — это «нет данных» (сервер грузит мир
+# после перезапуска, ответ serverinfo неполный). Раньше такие замеры писались нулями, и в «Графиках» было
+# «мин 0 MB» у памяти и «мин 0» у FPS. Теперь пишется NULL, а старые нули при показе пропускаются.
+NONZERO = ("fps", "entities", "mem")
+
+
+def _pos(v, cast):
+    return cast(v) if v else None
 
 # период окна графиков: (подпись, длина окна в секундах, число точек на графике)
 PERIODS = {"6h": ("6 часов", 6 * 3600, 24), "24h": ("24 часа", 24 * 3600, 24), "7d": ("7 дней", 7 * 86400, 28)}
@@ -28,8 +36,8 @@ class SamplesStore:
         self._last_sample = ts
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO server_samples VALUES(?,?,?,?,?,?,?,?,?)",
-                            (int(ts), int(players), int(maxp or 0), int(queued or 0), float(fps or 0),
-                             int(entities or 0), float(mem or 0), float(net_in or 0), float(net_out or 0)))
+                            (int(ts), int(players), int(maxp or 0), int(queued or 0), _pos(fps, float),
+                             _pos(entities, int), _pos(mem, float), float(net_in or 0), float(net_out or 0)))
             if int(ts) % 3600 < SAMPLE_EVERY:        # раз в час подчищаем старое
                 self.db.execute("DELETE FROM server_samples WHERE ts < ?", (int(ts) - KEEP_DAYS * 86400,))
         return True
@@ -44,12 +52,13 @@ class SamplesStore:
 def bucketize(rows, field, since, until, n):
     """Средние значения поля по n равным отрезкам окна [since, until]; отрезок без замеров — None (разрыв линии)."""
     i = 1 + FIELDS.index(field)
+    skip0 = field in NONZERO
     span = (until - since) / n
     sums = [0.0] * n
     cnt = [0] * n
     for r in rows:
         k = int((r[0] - since) // span)
-        if 0 <= k < n and r[i] is not None:
+        if 0 <= k < n and r[i] is not None and not (skip0 and not r[i]):
             sums[k] += r[i]
             cnt[k] += 1
     return [sums[k] / cnt[k] if cnt[k] else None for k in range(n)]

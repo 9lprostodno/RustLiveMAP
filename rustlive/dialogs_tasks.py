@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from . import icons
 from .tasks import KINDS, fmt_ts, new_task, next_run, split_cmds, when_text
-from .uifit import fit_window
+from .uifit import PadDelegate, fit_window
 
 
 class TaskEditDialog(QDialog):
@@ -162,6 +162,10 @@ class TasksDialog(QDialog):
                                   QHeaderView.ResizeMode.ResizeToContents)):
             h.setSectionResizeMode(c, mode)
         self.table.setAlternatingRowColors(True)
+        # запас справа у колонок по содержимому: «Периодически» шло впритык к соседней колонке
+        self._pad = PadDelegate(self.table)
+        for c in (1, 2, 4):
+            self.table.setItemDelegateForColumn(c, self._pad)
         self.table.cellDoubleClicked.connect(lambda *_: self.edit())
         self.table.itemChanged.connect(self._on_check)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)

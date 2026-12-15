@@ -6,7 +6,7 @@
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QFontMetrics, QGuiApplication, QPainter
-from PySide6.QtWidgets import QComboBox, QLabel, QScrollArea, QSizePolicy
+from PySide6.QtWidgets import QComboBox, QLabel, QScrollArea, QSizePolicy, QStyledItemDelegate
 
 from . import icons
 
@@ -49,6 +49,35 @@ def fit_window(widget, w, h, share=SCREEN_SHARE):
         widget.resize(w, h)
         return
     widget.resize(size)
+
+
+class PadDelegate(QStyledItemDelegate):
+    """Ячейки таблицы с запасом по ширине: колонка «по содержимому» не упирается текстом в соседнюю.
+    Запас — от высоты шрифта, поэтому растёт вместе с масштабом Windows."""
+
+    def sizeHint(self, option, index):
+        s = super().sizeHint(option, index)
+        return QSize(s.width() + max(10, option.fontMetrics.height()), s.height())
+
+
+class StickToBottom(QObject):
+    """Лента (игровой чат) остаётся у последних сообщений, когда меняется её ширина: текст переносится заново,
+    высота документа меняется, а положение прокрутки — нет, и после сжатия окна лента уезжала к старым
+    сообщениям. Если пользователь сам листал вверх — положение не трогаем."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.sb = view.verticalScrollBar()
+        self.stick = True
+        self.sb.valueChanged.connect(self._on_value)
+        self.sb.rangeChanged.connect(self._on_range)
+
+    def _on_value(self, v):
+        self.stick = v >= self.sb.maximum() - 4
+
+    def _on_range(self, _lo, hi):
+        if self.stick and self.sb.value() != hi:
+            self.sb.setValue(hi)
 
 
 def keep_on_screen(widget):

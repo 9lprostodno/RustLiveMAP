@@ -93,3 +93,28 @@ assert "b.setAutoDefault(False)" in (_src / "dialogs_files.py").read_text(encodi
 # «Отключиться» и «Остановить сервер» стоят рядом — значки у них разные
 assert '"🔌 Отключиться"' in (_src / "window_status.py").read_text(encoding="utf-8")
 print("BUTTONS OK")
+
+# «Все игроки»: у игрока онлайн «Был в игре» — «сейчас», вышел — снова время из логов
+import rustlive.window_players as WP
+
+
+class Cell:
+    def __init__(self, t=""): self.t = t
+    def text(self): return self.t
+    def setText(self, t): self.t = t
+
+
+class Tbl:
+    def __init__(self, cells): self.cells = cells
+    def item(self, r, c): return self.cells[r][c]
+    def blockSignals(self, _b): pass
+
+
+m = WP.PlayersMixin()
+m.all_table = Tbl([[Cell("A"), Cell("14.12 10:00"), Cell("")], [Cell("B"), Cell("—"), Cell("")]])
+m._all_sids, m._all_last = ["1", "2"], ["14.12 10:00", "—"]
+m._all_online_only({"1"})
+assert [c.t for c in m.all_table.cells[0]] == ["A", "сейчас", "●"] and m.all_table.cells[1][1].t == "—"
+m._all_online_only(set())
+assert [c.t for c in m.all_table.cells[0]] == ["A", "14.12 10:00", ""]
+print("ALL PLAYERS OK")

@@ -103,6 +103,9 @@ class ChatMixin:
                 self._console_sinks.remove(sink)
         for ts, typ, text in items:
             self.console_buf.append((ts, typ, text))
+        feed = getattr(self, "news_feed_console", None)
+        if server and feed is not None:                            # репорты, кики, баны -> «Новости сервера»
+            feed(items)
 
     def clear_console(self):
         self.console_buf.clear()
@@ -117,6 +120,7 @@ class ChatMixin:
     def on_chat(self, entries):
         sb = self.chat_view.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
+        fresh = []
         for e in entries:
             if e.get("channel") == 1:                      # чат команды — в базу (привязка к команде по составу)
                 self.log_store.add_team_chat(e["time"], e["user_id"], e["name"], e["text"])
@@ -127,8 +131,12 @@ class ChatMixin:
                 continue
             self._remember_chat(line)
             self.chat_view.append(self.format_chat(e))
+            fresh.append(e)
         if at_bottom:
             sb.setValue(sb.maximum())
+        feed = getattr(self, "news_feed_chat", None)
+        if fresh and feed is not None:                     # админ, читы, лаги в чате -> «Новости сервера»
+            feed(fresh)
 
     def on_chat_status(self, text):
         if text != self._chat_status_last:  # не спамим одинаковыми ошибками

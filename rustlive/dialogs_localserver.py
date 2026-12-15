@@ -1,13 +1,30 @@
 """Rust Live Map: окно «Параметры запуска» локального сервера."""
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .serverparams import (
     EXTRA, FLAGS, MAIN, MANDATORY, NEW_DEFAULTS, auto_ports, flag_on, legacy_to_extra, parse_bat, preview, validate,
 )
+
+
+class _FlagNote(QLabel):
+    """Описание флага рядом с галочкой: переносится по словам, щелчок по нему ставит или снимает галочку."""
+
+    def __init__(self, text, box):
+        super().__init__(text)
+        self.box = box
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)   # не раздвигает окно вширь
+        self.setMinimumWidth(120)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.box.isEnabled():
+            self.box.toggle()
+        super().mousePressEvent(e)
 
 
 class LocalServerParamsDialog(QDialog):
@@ -44,15 +61,24 @@ class LocalServerParamsDialog(QDialog):
         self.flags = {}
         fl = QVBoxLayout()
         for key, text, tip in FLAGS:
-            cb = QCheckBox(f"{text} — {tip}")
+            # флаг — галочкой, описание — переносимой строкой рядом: длинное описание (-autoupdate) больше не
+            # уходит за правый край окна
+            cb = QCheckBox(text)
             cb.setChecked(flag_on(params, key))
+            desc = _FlagNote(f"— {tip}", cb)
             if key in MANDATORY:
                 cb.setEnabled(False)
                 cb.setToolTip("Обязательный параметр: отключить нельзя")
+                desc.setToolTip(cb.toolTip())
             cb.toggled.connect(self.refresh)
             self.flags[key] = cb
-            fl.addWidget(cb)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(cb, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(desc, 1)
+            fl.addLayout(row)
         pw = QLabel("+rcon.password — берётся из поля «RCON пароль» в настройках (хранится зашифрованным)")
+        pw.setWordWrap(True)
         pw.setStyleSheet("color:#9a9aa0")
         fl.addWidget(pw)
         box_flags = QGroupBox("Флаги запуска")
@@ -64,7 +90,8 @@ class LocalServerParamsDialog(QDialog):
 
         self.prev = QPlainTextEdit()
         self.prev.setReadOnly(True)
-        self.prev.setMaximumHeight(90)
+        self.prev.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)   # команда видна целиком, без прокрутки вбок
+        self.prev.setMaximumHeight(110)
         self.prev.setStyleSheet("font-family:Consolas,monospace")
         self.err = QLabel("")
         self.err.setWordWrap(True)

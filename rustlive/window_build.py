@@ -12,8 +12,8 @@ from .mapview import (
     HeatLegend,
     HudChip,
 )
-from . import icons
-from .uifit import AlertLabel, ElideCombo, ElideLabel, HoverCard, LayoutWatch, compact_text
+from . import __version__, icons
+from .uifit import AlertLabel, ElideCombo, ElideLabel, HoverCard, LayoutWatch, StickToBottom, compact_text
 
 PANEL_MIN_W = 300       # панель статистики уже этого не сжимается; вкладки, которым не хватило места, листаются стрелками
 CHAT_MIN_W = 160
@@ -125,9 +125,16 @@ class BuildMixin:
         tb.addAction(a_con)
         self._tb_register(a_con, self.TB_SECONDARY)
 
+        # «Новости сервера»: репорты F7, кики/баны, админ и читы в чате; число непрочитанных — на значке
+        self.a_news = icons.apply(QAction("📰 Новости", self))
+        self.a_news.setToolTip("Новости сервера")
+        self.a_news.triggered.connect(lambda *_: self.open_news())
+        tb.addAction(self.a_news)
+        self._tb_register(self.a_news, self.TB_SECONDARY)
+
         tb.addSeparator()
 
-        self.a_fit = icons.apply(QAction("⤢ По размеру", self))
+        self.a_fit = icons.apply(QAction("⤢ Вся карта в окне", self))
         self.a_fit.setToolTip("Показать карту целиком (Ctrl+0)")
         self.a_fit.triggered.connect(self.view.fit)      # в меню по правому клику на карте
 
@@ -143,7 +150,7 @@ class BuildMixin:
         self.a_hp.setChecked(bool(self.cfg["show_hp"]))
         self.a_bases = icons.apply(QAction("🏠 Базы", self, checkable=True))
         self.a_bases.setChecked(bool(self.cfg["show_bases"]))
-        self.a_grid = icons.apply(QAction("▦ Сетка", self, checkable=True))
+        self.a_grid = icons.menu_check(icons.apply(QAction("▦ Сетка", self, checkable=True)))
         self.a_grid.setToolTip("Координатная сетка карты")
         self.a_grid.setChecked(bool(self.cfg.get("show_grid")))
         self.a_marks = QAction("✕ События", self, checkable=True)
@@ -176,7 +183,7 @@ class BuildMixin:
         on = set(self.cfg.get("marks_cats") or [])
         for cat, text in (("pvp", "⚔ PvP (убийства игроков)"), ("self", "💀 Суицид и среда (голод, падение…)"),
                           ("pve", "🐺 NPC, животные, техника")):
-            ca = icons.apply(QAction(text, mm2, checkable=True))
+            ca = icons.menu_check(icons.apply(QAction(text, mm2, checkable=True)))   # флажок вместо значка: видно, что включено
             ca.setChecked(cat in on)
             ca.toggled.connect(self.on_marks_cats)
             mm2.addAction(ca)
@@ -195,7 +202,7 @@ class BuildMixin:
         self.heat_actions = {}
         for mode, text in (("off", "Выключено"), ("move", "🚶 Передвижение игроков"),
                            ("pvp", "⚔ PvP-зоны (убийства игрок→игрок)")):
-            a = icons.apply(QAction(text, hm, checkable=True))
+            a = icons.menu_check(icons.apply(QAction(text, hm, checkable=True)), radio=True)   # один из трёх — кружок
             a.setChecked(self.cfg.get("heat_mode", "off") == mode)
             a.triggered.connect(lambda _c=False, m=mode: self.set_heat_mode(m))
             grp.addAction(a)
@@ -521,6 +528,7 @@ class BuildMixin:
         self.chat_view = QTextBrowser()
         self.chat_view.setOpenLinks(False)
         self.chat_view.document().setMaximumBlockCount(1000)
+        self._chat_stick = StickToBottom(self.chat_view)   # сжали окно — чат остаётся у последних сообщений
         self.search_view = QTextBrowser()
         self.search_view.setOpenLinks(False)
         self.chat_stack = QStackedWidget()
@@ -563,6 +571,7 @@ class BuildMixin:
         for dock, text in ((self.panel_dock, "📊 Статистика"), (self.chat_dock, "💬 Чат")):
             act = dock.toggleViewAction()
             icons.set_text(act, text)
+            icons.menu_check(act)
             pm.addAction(act)
         pbtn.setMenu(pm)
         self.toolbar.insertWidget(self._panels_anchor, pbtn)
@@ -626,4 +635,9 @@ class BuildMixin:
         self.heat_label = HeatLegend(vp)
         sb.addPermanentWidget(self.busy)
         sb.addPermanentWidget(self.dates_label)
+        # версия программы — неброско в правом углу строки состояния
+        self.ver_label = QLabel(f"v{__version__}")
+        self.ver_label.setStyleSheet("color:#7a7a82; padding: 0px 6px 0px 8px")
+        self.ver_label.setToolTip(f"Rust Live Map, версия {__version__}")
+        sb.addPermanentWidget(self.ver_label)
         self.reposition_hud()
