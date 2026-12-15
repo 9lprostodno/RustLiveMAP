@@ -98,11 +98,24 @@ class BanDialog(_ModDialog):
 
 
 class DeleteDialog(_ModDialog):
-    def __init__(self, name, sid, parent=None):
+    MATES_SHOWN = 8
+
+    def __init__(self, name, sid, parent=None, teammates=None):
         super().__init__("Удаление имущества игрока", name, sid, "💣 Удалить всё", True, parent)
         self.text_label(
             "С карты будет удалено <b>всё, что поставил этот игрок</b>: постройки, двери, шкафы, ящики и печи "
             "вместе с содержимым, турели, ловушки, спальники и прочие предметы на земле.", "#ddd")
+        # entity.deleteby удаляет по тому, кто поставил объект, а не по тому, чья база
+        self.text_label(
+            "Удаление идёт по тому, <b>кто поставил</b> объект, а не по тому, чья база. Стены, фундаменты и двери, "
+            "которые игрок ставил в базе команды или помогал строить другим, тоже исчезнут — чужая база может "
+            "остаться с дырами или развалиться.", "#f0a030")
+        mates = dict(teammates or {})
+        if mates:
+            names = [html.escape(str(n or s)) for s, n in sorted(mates.items(), key=lambda kv: str(kv[1]).casefold())]
+            more = len(names) - self.MATES_SHOWN
+            shown = ", ".join(names[:self.MATES_SHOWN]) + (f" и ещё {more}" if more > 0 else "")
+            self.text_label(f"Сейчас в команде с ним: <b>{shown}</b>. Их базы могут пострадать.", "#f0a030")
         self.text_label("Отменить это нельзя.", "#ff6b6b")
         self.text_label(f"Чтобы подтвердить, введите слово <b>{DELETE_WORD}</b>:")
         self.word = QLineEdit()

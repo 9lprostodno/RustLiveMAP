@@ -113,7 +113,12 @@ class ChatMixin:
     def run_console_command(self, cmd):
         """Отправляет команду серверу по RCON. Возвращает текст ошибки или None.
         Во время переподключения команда не принимается (не встаёт в очередь, чтобы не выполниться потом)."""
-        if not self.console_ready() or self.chat_worker.send_command(cmd) is False:
+        if not self.console_ready():
+            return "Нет подключения к консоли сервера — команда не отправлена"
+        mod = self.console_mod_command(cmd)         # mute, kick, banid, teleport… — с записью в журнал действий
+        if mod is not None:
+            return None if mod else "Нет подключения к консоли сервера — команда не отправлена"
+        if self.chat_worker.send_command(cmd) is False:
             return "Нет подключения к консоли сервера — команда не отправлена"
         return None
 

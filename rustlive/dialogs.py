@@ -835,11 +835,19 @@ class SettingsDialog(QDialog):
 
     def _test_done(self, res):
         ents, fp, conn = res
+        learned = False
         if fp and not self._hostkey and conn == (self.ftp_host.text().strip(), self.ftp_port.value()):
             self._hostkey = fp
+            learned = True
         e = pick_map(ents)
-        self.ftp_info.setText(f"✓ Найдено карт: {len(ents)}. Свежая: {e[0]}" if e
-                              else "✓ Подключение есть, файлов .map не найдено")
+        text = (f"✓ Найдено карт: {len(ents)}. Свежая: {e[0]}" if e
+                else "✓ Подключение есть, файлов .map не найдено")
+        if learned:
+            # первое подключение по SSH: ключ сервера запоминается — показываем его, чтобы можно было сверить
+            text += (f"\nКлюч сервера SSH запомнен: {fp}. Сверьте с ключом на сервере "
+                     "(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). Если ключ потом изменится, "
+                     "подключение будет отклонено.")
+        self.ftp_info.setText(text)
 
     def _test_failed(self, err):
         self.ftp_info.setText(f"✗ {err}")

@@ -457,7 +457,15 @@ class ConsoleWorker(_RconThread):
     status_changed = Signal(str)
     link_changed = Signal(bool)        # True — подключились к консоли сервера, False — связь пропала
     host_seen = Signal(str)
-    mod_result = Signal(str, bool)     # действие модерации: (запись, отправлено ли серверу)
+    mod_result = Signal(int, str, bool)   # действие модерации: (номер, запись, отправлено ли серверу)
+    mod_reply = Signal(int, str, str)     # ответ сервера на команду действия: (номер, команда, текст)
+    mod_done = Signal(int)                # сервер обработал все команды действия (пришёл ответ на контрольный запрос)
+
+    # Контрольный запрос после команд модерации. Сервер выполняет команды RCON по очереди и отвечает в том же
+    # порядке, поэтому ответ на него означает: все команды действия выполнены, а у тех, на которые ответа
+    # не было, ответа не будет (ванильные mute/unmute при успехе молчат). Команда только читает значение.
+    MOD_MARK = "server.seed"
+    GUARD_LOG = 60.0                      # ошибку базы/диска пишем в error.log не чаще раза в минуту
 
     MOD_TTL = 10.0                     # действие модерации не отправляется позже, чем через 10 с после нажатия
 
@@ -481,6 +489,9 @@ class ConsoleWorker(_RconThread):
         self.mod_box = deque(maxlen=50)  # действия модерации: (когда нажато, запись для журнала, [команды])
         self.connected = False           # соединение с консолью сейчас открыто (между повторами подключения — нет)
         self.cmds = {}                 # Identifier -> команда, ждём ответ
+        self.mod_ids = {}              # Identifier -> номер действия модерации (команда из self.cmds)
+        self.marks = {}                # Identifier контрольного запроса -> номер действия модерации
+        self._guard_t = 0.0
         self.chat_ids = deque()        # номера наших запросов chat.tail (ответ на любой из них — чат)
         self._seen_set, self._seen_q = set(), deque()
         self._err_shown = False          # в панели чата висит «ошибка» — после подключения напишем «подключено»
@@ -495,18 +506,61 @@ class ConsoleWorker(_RconThread):
         self.outbox.append(cmd)
         return True
 
-    def send_mod(self, note, cmds):
+    def send_mod(self, note, cmds, action=0):
         """Действие модерации: строка «[Mod] …» в журнал консоли и команды — только при живом соединении.
-        Если связь пропала (переподключение), действие не копится и не выполняется позже само: mod_result(.., False)."""
-        self.mod_box.append((time.time(), note, list(cmds)))
+        Если связь пропала (переподключение), действие не копится и не выполняется позже само:
+        mod_result(номер, .., False). Ответы сервера — сигналы mod_reply и mod_done с тем же номером."""
+        self.mod_box.append((time.time(), note, list(cmds), int(action or 0)))
 
-    def _send(self, ws, cmd, now):
+    @staticmethod
+    def _trim(d, n=200):
+        while len(d) > n:                  # ответы, которые так и не пришли, не копим бесконечно
+            d.pop(next(iter(d)))
+
+    def _send(self, ws, cmd, now, action=0):
         self._ident += 1
         self.cmds[self._ident] = cmd
-        while len(self.cmds) > 200:        # ответы, которые так и не пришли, не копим бесконечно
-            self.cmds.pop(next(iter(self.cmds)))
+        self._trim(self.cmds)
+        if action:
+            self.mod_ids[self._ident] = action
+            self._trim(self.mod_ids)
         ws.send(json.dumps({"Identifier": self._ident, "Message": cmd, "Stacktrace": "", "Type": 3}))
         self._emit_console([(now, "Cmd", "> " + cmd)])
+
+    def _send_mark(self, ws, action):
+        self._ident += 1
+        self.marks[self._ident] = action
+        self._trim(self.marks)
+        ws.send(json.dumps({"Identifier": self._ident, "Message": self.MOD_MARK, "Stacktrace": "", "Type": 3}))
+
+    def _send_mods(self, ws, now):
+        while self.mod_box:
+            _t, note, cmds, action = self.mod_box.popleft()
+            sent = False
+            try:
+                self._emit_console([(now, "Mod", note)])
+                for cmd in cmds:
+                    self._send(ws, cmd, now, action)
+                    sent = True
+                if action:
+                    self._send_mark(ws, action)
+            finally:
+                self.mod_result.emit(action, note, sent)
+
+    def _guard(self, what, fn, *a):
+        """Ошибка базы статистики или диска при разборе строки — не обрыв связи с сервером:
+        раньше любое исключение здесь считалось разрывом, и консоль переподключалась по кругу."""
+        try:
+            return fn(*a)
+        except Exception as e:
+            now = time.time()
+            if now - self._guard_t >= self.GUARD_LOG:
+                self._guard_t = now
+                log_error(f"Консоль сервера: ошибка ({what}): {type(e).__name__}: {e}")
+                items = [(now, "Error", f"Ошибка записи ({what}): {e}. Связь с сервером не прервана.")]
+                self._log(items)
+                self.console_lines.emit(items)
+            return None
 
     def _ask_chat(self, ws):
         self._ident += 1
@@ -518,9 +572,9 @@ class ConsoleWorker(_RconThread):
 
     def _drop_stale_mod(self, now, everything=False):
         while self.mod_box and (everything or now - self.mod_box[0][0] > self.MOD_TTL):
-            _t, note, _c = self.mod_box.popleft()
+            _t, note, _c, action = self.mod_box.popleft()
             self._emit_console([(now, "Error", f"Нет связи с консолью сервера — не выполнено: {note}")])
-            self.mod_result.emit(note, False)
+            self.mod_result.emit(action, note, False)
 
     def _drop_outbox(self, now):
         while self.outbox:
@@ -533,9 +587,12 @@ class ConsoleWorker(_RconThread):
         return [(ts, typ, ln.rstrip()) for ln in text.splitlines() if ln.strip()]
 
     def _log(self, items):
-        for ts, typ, text in items:
-            prefix = "" if typ in ("Generic", "None", "", "Cmd") else f"[{typ}] "
-            self.clog.write(ts, f"{time.strftime('%H:%M:%S', time.localtime(ts))} {prefix}{text}")
+        try:
+            for ts, typ, text in items:
+                prefix = "" if typ in ("Generic", "None", "", "Cmd") else f"[{typ}] "
+                self.clog.write(ts, f"{time.strftime('%H:%M:%S', time.localtime(ts))} {prefix}{text}")
+        except Exception:                   # диск полон / нет прав — консоль на экране работает дальше
+            pass
 
     def _emit_console(self, items):
         self._log(items)
@@ -558,7 +615,7 @@ class ConsoleWorker(_RconThread):
             if LIVE_MARKERS_RE.search(line):
                 lines.append(line)
         if lines:
-            self.store.apply_live(time.time(), lines)
+            self._guard("статистика", self.store.apply_live, time.time(), lines)
 
     @staticmethod
     def _last_int(v):
@@ -573,7 +630,7 @@ class ConsoleWorker(_RconThread):
         if self._stop:
             return
         if seed is not None:
-            self.store.note_seed(time.time(), seed, world, live=True)
+            self._guard("вайп", self.store.note_seed, time.time(), seed, world, True)
         if host is not None:
             h = str(host)
             m = re.search(r'"(.*)"', h)
@@ -607,13 +664,19 @@ class ConsoleWorker(_RconThread):
             if self.chat_on:
                 new = self._fresh(parse_chat(data.get("Message")))
                 for e in new:
-                    self.chatlog.write(e["time"], chat_file_line(e))
+                    self._guard("лог чата", self.chatlog.write, e["time"], chat_file_line(e))
                 if new:
                     self.chat_received.emit(new)
+        elif ident in self.marks:                      # контрольный запрос после команд модерации
+            self.mod_done.emit(self.marks.pop(ident))
         elif ident in self.cmds:                       # ответ на нашу команду
-            self.cmds.pop(ident)
-            items = self._split(time.time(), "Reply", data.get("Message"))
+            cmd = self.cmds.pop(ident)
+            action = self.mod_ids.pop(ident, 0)
+            msg = data.get("Message")
+            items = self._split(time.time(), "Reply", msg)
             self._emit_console(items or [(time.time(), "Reply", "(пустой ответ)")])
+            if action:
+                self.mod_reply.emit(action, str(cmd), "\n".join(t for _ts, _ty, t in items))
         elif ident > 0:
             return                                     # запоздавший ответ на наш прежний запрос — не событие сервера
         else:
@@ -647,12 +710,7 @@ class ConsoleWorker(_RconThread):
                 while not self._stop:
                     now = time.time()
                     self._drop_stale_mod(now)
-                    while self.mod_box:
-                        _t, note, cmds = self.mod_box.popleft()
-                        self._emit_console([(now, "Mod", note)])
-                        for cmd in cmds:
-                            self._send(ws, cmd, now)
-                        self.mod_result.emit(note, True)
+                    self._send_mods(ws, now)
                     while self.outbox:          # команды из окна «Консоль»
                         self._send(ws, self.outbox.popleft(), now)
                     if self.chat_on and now - last_poll >= self.POLL:
@@ -692,13 +750,16 @@ class ConsoleWorker(_RconThread):
                     self.connected = False
                     self.link_changed.emit(False)
                 self.chat_ids.clear()
+                self.marks.clear()             # ответов на прежнем соединении уже не будет
+                self.mod_ids.clear()
                 self._close(ws)
         self._drop_outbox(time.time())
         self.clog.close()
         self.chatlog.close()
 
 
-RE_RENDER_SAVED = re.compile(r"Saved map render to:\s*(.+?\.png)", re.IGNORECASE)
+# строка ответа целиком, с начала строки: «[CHAT] Вася : Saved map render to: …» — не она
+RE_RENDER_SAVED = re.compile(r"^\s*Saved map render to:\s*(.+?\.png)\s*$", re.IGNORECASE | re.MULTILINE)
 RE_RENDER_NAME = re.compile(r"map_(\d+)_(-?\d+)\.png", re.IGNORECASE)
 
 
@@ -706,6 +767,21 @@ def find_render_path(text):
     """'Saved map render to: D:\\Server\\rustds\\map_3750_505918.png' -> путь к png или None."""
     m = RE_RENDER_SAVED.search(str(text or ""))
     return m.group(1).strip() if m else None
+
+
+def render_reply_path(data, ident):
+    """Путь к карте из сообщения RCON, только если это ответ на наш world.rendermap (номер ident) или строка
+    консоли сервера (0/-1), не чат, и имя файла — как у рендера сервера (map_<размер>_<сид>.png).
+    Раньше путь брался из любого сообщения, и игрок мог написать в чат «Saved map render to: …»."""
+    if not isinstance(data, dict) or str(data.get("Type")) == "Chat":
+        return None
+    if rcon_ident(data) not in (ident, 0, -1):
+        return None
+    path = find_render_path(data.get("Message"))
+    if not path:
+        return None
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return path if parse_render_name(name) else None
 
 
 def parse_render_name(name):
@@ -765,8 +841,7 @@ class MapFetchWorker(_RconThread):
                     data = json.loads(raw)
                 except Exception:
                     continue
-                if isinstance(data, dict):
-                    path = find_render_path(data.get("Message"))
+                path = render_reply_path(data, self._ident)
             if self._stop:
                 return
             if not path:
