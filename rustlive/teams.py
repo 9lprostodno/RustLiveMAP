@@ -78,16 +78,8 @@ class TeamsStore:
 
     def _team_txn(self, fn):
         with self.lock:
-            self.db.execute("BEGIN")
-            try:
+            with self._atomic("sp_team"):          # откат возвращает и ники в памяти (self.names)
                 fn()
-                self.db.execute("COMMIT")
-            except Exception:
-                try:
-                    self.db.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
             self.team_version += 1
 
     def team_snapshot(self, ts, info):

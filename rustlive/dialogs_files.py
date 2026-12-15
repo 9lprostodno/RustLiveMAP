@@ -70,6 +70,8 @@ def do_download(fs, base, entries, dest):
     n = 0
     for e in entries:
         src = fs.join(base, e.name)
+        if e.is_link:
+            continue                                   # ссылка (junction/symlink): содержимое не здесь — не скачиваем
         if e.is_dir:
             for rp, rel in fs.walk_files(src):
                 fs.download(rp, str(Path(dest) / e.name / Path(*rel.split("/"))))
@@ -112,10 +114,10 @@ def do_upload(fs, base, paths):
 def do_delete(fs, base, entries):
     for e in entries:
         p = fs.join(base, e.name)
-        if e.is_dir:
+        if e.is_dir and not e.is_link:
             fs.delete_tree(p)
         else:
-            fs.remove_file(p)
+            fs.remove_file(p)                          # ссылка удаляется сама, без того, на что она указывает
     return len(entries)
 
 
@@ -327,11 +329,15 @@ class ServerFilesDialog(QDialog):
         def ok(res):
             self.set_busy(False)
             value, fp = res
-            if fp and not self.cfg.get("ssh_hostkey"):
+            learned = bool(fp and not self.cfg.get("ssh_hostkey"))
+            if learned:
                 self.cfg["ssh_hostkey"] = fp             # первое подключение: запоминаем ключ сервера
                 if self.save:
                     self.save()
             done(value)
+            if learned:
+                self.say(f"Первое подключение: ключ сервера SSH запомнен ({fp}). Если он изменится, "
+                         "подключение будет отклонено.")
 
         def err(msg):
             self.set_busy(False)
@@ -360,9 +366,12 @@ class ServerFilesDialog(QDialog):
             self.entries = sort_entries(entries)
             self.table.setRowCount(len(self.entries))
             for r, e in enumerate(self.entries):
-                it = QTableWidgetItem(e.name)
+                it = QTableWidgetItem(e.name + (" ↪" if e.is_link else ""))
                 if e.is_dir:
                     it.setIcon(icons.icon("📁"))
+                if e.is_link:
+                    it.setToolTip("Ссылка (junction или symlink): её содержимое лежит в другом месте. "
+                                  "Открыть, скачать или очистить его отсюда нельзя; удаление убирает только ссылку.")
                 it.setData(Qt.ItemDataRole.UserRole, e.name)
                 self.table.setItem(r, 0, it)
                 self.table.setItem(r, 1, QTableWidgetItem("" if e.is_dir else fmt_size(e.size)))
@@ -393,15 +402,20 @@ class ServerFilesDialog(QDialog):
         if not (0 <= row < len(self.entries)):
             return
         e = self.entries[row]
-        if e.is_dir:
+        if e.is_link:
+            self.say("Это ссылка (junction/symlink) — её содержимое лежит в другом месте, открыть её отсюда нельзя.",
+                     True)
+        elif e.is_dir:
             self.goto(self.pf.join(self.cur, e.name))
         else:
             self.edit_file()
 
     # ---- операции ----
     def download(self):
-        sel = self.selected()
+        sel = [e for e in self.selected() if not e.is_link]
         if not sel:
+            if self.selected():
+                return self.say("Ссылки (junction/symlink) не скачиваются: их содержимое лежит в другом месте.", True)
             return self.say("Выберите файлы или папки для скачивания.", True)
         dest = QFileDialog.getExistingDirectory(self, "Куда скачать")
         if not dest:
@@ -509,10 +523,12 @@ class ServerFilesDialog(QDialog):
         sel = self.selected()
         if not sel:
             return self.say("Выберите, что удалить.", True)
-        names = [e.name + ("/" if e.is_dir else "") for e in sel]
+        names = [e.name + (" (ссылка)" if e.is_link else "/" if e.is_dir else "") for e in sel]
         text = "Удалить с сервера:\n  " + "\n  ".join(names[:12]) + ("\n  …" if len(names) > 12 else "")
         if any(e.is_dir for e in sel):
             text += "\n\nПапки удаляются вместе со всем содержимым."
+        if any(e.is_link for e in sel):
+            text += "\nУ ссылок удаляется только сама ссылка, то, на что она указывает, остаётся."
         text += "\n\nОтменить это будет нельзя."
         box = QMessageBox(QMessageBox.Icon.Warning, "Удаление", text, parent=self)
         yes = box.addButton("Удалить", QMessageBox.ButtonRole.DestructiveRole)

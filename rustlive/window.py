@@ -1,5 +1,6 @@
 """Rust Live Map: модуль window."""
 
+import sys
 import time
 
 from PySide6.QtCore import QTimer, Qt, Signal
@@ -10,9 +11,6 @@ from .config import (
 )
 from .mapview import (
     MapView,
-)
-from .stats import (
-    open_stats_store,
 )
 from .window_build import (
     BuildMixin,
@@ -92,7 +90,9 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
         self.player_heat = None        # SteamID игрока, чьи передвижения показаны на карте
         self._all_sig = None
         self._chat_status_last = ""
-        self.log_store = open_stats_store(self.cfg)
+        self.log_store = self.open_store_or_ask()     # занята другой программой — «Повторить / Выход»
+        if self.log_store is None:
+            sys.exit(0)                               # потоки ещё не запущены, сохранять нечего
         self.attach_store()
         self.wipe_changed.connect(self.on_new_wipe)
         self.db_ready.connect(self.on_db_ready)
@@ -201,7 +201,7 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
         self._exit_started = True
         self.save_layout()
         self.return_map()
-        for attr in ("files_win", "charts_win", "console_win", "tasks_win", "news_win"):
+        for attr in ("files_win", "charts_win", "console_win", "tasks_win", "news_win", "actions_win"):
             win = getattr(self, attr, None)
             if win is not None:
                 try:
@@ -237,7 +237,12 @@ class MainWindow(MapMixin, HeatMixin, StatusMixin, PlayersMixin, ModerationMixin
             return
         self._graveyard.reap()
         try:
-            self.log_store.close()                      # после потока консоли: он пишет в эту базу
+            self.log_store.close(wait=5.0)              # после потока консоли: он пишет в эту базу
         except Exception as ex:
             print(f"Закрытие базы статистики: {ex}")
+        try:                                            # действия без ответа сервера — так и отметить в журнале
+            self.sweep_mod_pending(time.time() + 10 ** 6)
+            self.action_log().close()
+        except Exception as ex:
+            print(f"Закрытие журнала действий: {ex}")
         QApplication.quit()

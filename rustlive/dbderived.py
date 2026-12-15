@@ -3,6 +3,8 @@
 Источник истины — таблица events. Эти таблицы её копии для быстрых запросов: при приёме события они обновляются
 в той же транзакции, а после операций над вайпами (граница, слияние, смена начала) пересчитываются заново."""
 
+import contextlib
+
 DERIVED_SQL = """
     -- кто и когда встречался в событиях вайпа (первое и последнее событие игрока в вайпе)
     CREATE TABLE IF NOT EXISTS player_wipe(
@@ -52,49 +54,82 @@ class DerivedStore:
 
     _open_sessions = None        # sid -> id открытой сессии (заход без выхода)
 
-    def rebuild_derived(self):
-        """Полный пересчёт player_wipe и sessions из events (одной транзакцией)."""
+    @contextlib.contextmanager
+    def _atomic(self, name="sp_main"):
+        """Всё внутри — одной транзакцией (SAVEPOINT: можно вкладывать, в том числе в открытую транзакцию
+        приёма строк консоли). Ошибка — откат и сброс кэшей в памяти, которые успели поменяться
+        (открытые сессии, ники, список вайпов): иначе они расходились бы с базой."""
         with self.lock:
             db = self.db
-            db.execute("BEGIN")
+            db.execute(f"SAVEPOINT {name}")
             try:
-                db.execute("DELETE FROM player_wipe")
-                db.execute(
-                    "INSERT INTO player_wipe(wipe_id, sid, first_ts, last_ts) "
-                    "SELECT wipe_id, s, MIN(ts), MAX(ts) FROM ("
-                    " SELECT wipe_id, a AS s, ts FROM events WHERE a IS NOT NULL AND kind!='report'"
-                    " UNION ALL SELECT wipe_id, b, ts FROM events WHERE b IS NOT NULL AND kind!='report')"
-                    " GROUP BY wipe_id, s")
-                db.execute("DELETE FROM pstat")
-                db.execute(PSTAT_REBUILD)
-                db.execute("DELETE FROM wipe_stats")
-                db.execute("INSERT INTO wipe_stats(wipe_id, n, lo, hi) "
-                           "SELECT wipe_id, COUNT(*), MIN(ts), MAX(ts) FROM events WHERE ts > 0 GROUP BY wipe_id")
-                db.execute("DELETE FROM sessions")
-                db.execute(
-                    "INSERT INTO sessions(sid, wipe_id, join_ts, leave_ts, reason) "
-                    "SELECT sid, wipe_id, join_ts, CASE WHEN nk='disc' THEN leave_ts END, "
-                    "       CASE WHEN nk='disc' THEN reason END FROM ("
-                    " SELECT a AS sid, wipe_id, kind, ts AS join_ts,"
-                    "        LEAD(ts) OVER (PARTITION BY a ORDER BY ts, id) AS leave_ts,"
-                    "        LEAD(kind) OVER (PARTITION BY a ORDER BY ts, id) AS nk,"
-                    "        LEAD(cause) OVER (PARTITION BY a ORDER BY ts, id) AS reason"
-                    " FROM events WHERE kind IN ('join','disc') AND a IS NOT NULL)"
-                    " WHERE kind='join' AND (nk='disc' OR nk IS NULL)")
-                db.execute("COMMIT")
-            except Exception:
+                yield db
+            except BaseException:
                 try:
-                    db.execute("ROLLBACK")
+                    db.execute(f"ROLLBACK TO {name}")
+                    db.execute(f"RELEASE {name}")
                 except Exception:
                     pass
+                self._after_rollback()
                 raise
+            try:
+                db.execute(f"RELEASE {name}")
+            except BaseException:
+                try:                               # COMMIT не прошёл (диск, блокировка) — транзакцию не оставляем открытой
+                    db.execute(f"ROLLBACK TO {name}")
+                    db.execute(f"RELEASE {name}")
+                except Exception:
+                    pass
+                self._after_rollback()
+                raise
+
+    def _after_rollback(self):
+        """Кэши в памяти — заново из базы после отката."""
+        self._open_sessions = None
+        self.epoch = getattr(self, "epoch", 0) + 1
+        try:
+            self.names = dict(self.db.execute("SELECT sid, name FROM names"))
+            reload = getattr(self, "_reload_wipes", None)
+            if reload is not None:
+                reload()
+                cur = self.current_wipe()
+                self._last_seed = cur["seed"] if cur else None
+        except Exception:
+            pass
+
+    def rebuild_derived(self):
+        """Полный пересчёт player_wipe и sessions из events (одной транзакцией; внутри чужой — её частью)."""
+        with self.lock, self._atomic("sp_derive") as db:
+            db.execute("DELETE FROM player_wipe")
+            db.execute(
+                "INSERT INTO player_wipe(wipe_id, sid, first_ts, last_ts) "
+                "SELECT wipe_id, s, MIN(ts), MAX(ts) FROM ("
+                " SELECT wipe_id, a AS s, ts FROM events WHERE a IS NOT NULL AND kind!='report'"
+                " UNION ALL SELECT wipe_id, b, ts FROM events WHERE b IS NOT NULL AND kind!='report')"
+                " GROUP BY wipe_id, s")
+            db.execute("DELETE FROM pstat")
+            db.execute(PSTAT_REBUILD)
+            db.execute("DELETE FROM wipe_stats")
+            db.execute("INSERT INTO wipe_stats(wipe_id, n, lo, hi) "
+                       "SELECT wipe_id, COUNT(*), MIN(ts), MAX(ts) FROM events WHERE ts > 0 GROUP BY wipe_id")
+            db.execute("DELETE FROM sessions")
+            db.execute(
+                "INSERT INTO sessions(sid, wipe_id, join_ts, leave_ts, reason) "
+                "SELECT sid, wipe_id, join_ts, CASE WHEN nk='disc' THEN leave_ts END, "
+                "       CASE WHEN nk='disc' THEN reason END FROM ("
+                " SELECT a AS sid, wipe_id, kind, ts AS join_ts,"
+                "        LEAD(ts) OVER (PARTITION BY a ORDER BY ts, id) AS leave_ts,"
+                "        LEAD(kind) OVER (PARTITION BY a ORDER BY ts, id) AS nk,"
+                "        LEAD(cause) OVER (PARTITION BY a ORDER BY ts, id) AS reason"
+                " FROM events WHERE kind IN ('join','disc') AND a IS NOT NULL)"
+                " WHERE kind='join' AND (nk='disc' OR nk IS NULL)")
             self._open_sessions = None
             self.version += 1
             self.epoch = getattr(self, "epoch", 0) + 1
 
     def drop_derived(self, wipe_id=None):
         """Убрать производные строки вайпа (или все) — когда удалены сами события."""
-        with self.lock:
+        with self._atomic("sp_drop"):
             for t in DERIVED_TABLES:
                 if wipe_id is None:
                     self.db.execute(f"DELETE FROM {t}")

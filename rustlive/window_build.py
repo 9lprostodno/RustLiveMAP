@@ -120,10 +120,26 @@ class BuildMixin:
         self._tb_register(tbtn, self.TB_SECONDARY)
 
         a_con = icons.apply(QAction("⌨ Консоль", self))
-        a_con.setToolTip("Окно консоли сервера: журнал, строка состояния и ввод команд")
+        a_con.setToolTip("Окно консоли сервера: журнал, строка состояния и ввод команд.\n"
+                         "Журнал действий администратора — стрелка у кнопки или Ctrl+J "
+                         "(в узком окне стрелки нет: Ctrl+J или меню игрока)")
         a_con.triggered.connect(lambda *_: self.open_console())
-        tb.addAction(a_con)
-        self._tb_register(a_con, self.TB_SECONDARY)
+        # «Консоль»: клик — окно консоли, стрелка — журнал действий администратора. Отдельная кнопка «Журнал»
+        # не влезала: в узком окне панель уходила за «»».
+        # Сжатая до значка кнопка — без стрелки и меню (журнал — Ctrl+J и меню игрока), чтобы ширина панели и пороги
+        # сжатия остались прежними.
+        cbtn = QToolButton()
+        self._con_btn = cbtn
+        cbtn.setDefaultAction(a_con)
+        cbtn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        cm = QMenu(cbtn)
+        cm.addAction("⌨ Консоль сервера", lambda *_: self.open_console())
+        cm.addAction("🛡 Журнал действий администратора…", lambda *_: self.open_actions())
+        icons.apply_menu(cm)
+        cbtn.setMenu(cm)
+        self._con_menu = cm
+        tb.addWidget(cbtn)
+        self._tb_register(a_con, self.TB_SECONDARY, cbtn)
 
         # «Новости сервера»: репорты F7, кики/баны, админ и читы в чате; число непрочитанных — на значке
         self.a_news = icons.apply(QAction("📰 Новости", self))
@@ -216,7 +232,8 @@ class BuildMixin:
 
         # горячие клавиши
         for seq, fn in (("Ctrl+F", self.focus_search), ("Ctrl+0", self.view.fit),
-                        ("Ctrl+R", self.toggle_rcon), ("Ctrl+,", self.open_settings)):
+                        ("Ctrl+R", self.toggle_rcon), ("Ctrl+,", self.open_settings),
+                        ("Ctrl+J", lambda: self.open_actions())):
             sc = QAction(self)
             sc.setShortcut(QKeySequence(seq))
             sc.triggered.connect(fn)
@@ -292,6 +309,16 @@ class BuildMixin:
                              else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                     if btn.toolButtonStyle() != style:
                         btn.setToolButtonStyle(style)
+                    if btn is getattr(self, "_con_btn", None):
+                        want_menu = None if compact else self._con_menu
+                        if btn.menu() is not want_menu:
+                            btn.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup if compact
+                                             else QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+                            btn.setMenu(want_menu)
+                            # правило темы QToolButton[popupMode="1"] (место под стрелку) применяется при
+                            # «полировке» стиля — после смены режима пересчитать, иначе запас под стрелку остаётся
+                            btn.style().unpolish(btn)
+                            btn.style().polish(btn)
                 cur = obj.toolTip()
                 if cur != self._tb_tip_set.get(obj, cur):   # подсказку поменяли снаружи (кнопка сервера: PID и т. п.)
                     self._tb_tips[obj] = cur

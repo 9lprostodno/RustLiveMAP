@@ -93,6 +93,9 @@ class PlayersMixin:
                             self.a_bases.isChecked(), self.selected_base)
 
     def refresh_table(self):
+        if getattr(self, "_menu_open", False):
+            self._table_dirty = True      # открыто меню игрока: строки под курсором не двигаем, обновим после
+            return
         q = self.search.text().strip().casefold()
         rows = [p for p in self.players if not q or q in p["name"].casefold()]
         rows.sort(key=lambda p: p["name"].lower())
@@ -101,28 +104,57 @@ class PlayersMixin:
             return
         self._table_sig = sig
 
-        sb = self.table.verticalScrollBar()
+        t = self.table
+        sb = t.verticalScrollBar()
         scroll = sb.value()
-        self.table.blockSignals(True)
-        self.table.clearSelection()
-        self.table.setRowCount(len(rows))
-        for r, p in enumerate(rows):
-            hp = f"{p['health']:.0f}" if p["health"] is not None else "—"
-            vals = [p["name"], hp, str(p["team"]) if p.get("team") else "—"]
-            for c, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                if c == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, p["steam_id"])
-                if c == 2 and p.get("team"):
-                    item.setForeground(QBrush(QColor(team_color(p["team"]))))
-                self.table.setItem(r, c, item)
-            if p["steam_id"] == self.selected:
-                self.table.selectRow(r)
-        self.table.blockSignals(False)
+        hdr = t.horizontalHeader()
+        RM = QHeaderView.ResizeMode
+        brushes = getattr(self, "_team_brushes", None)
+        if brushes is None or len(brushes) > 4096:
+            brushes = self._team_brushes = {}
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        # автоширина колонок пересчитывалась бы на каждую ячейку: на 500 игроках — секунды на каждое обновление
+        hdr.setSectionResizeMode(1, RM.Fixed)
+        hdr.setSectionResizeMode(2, RM.Fixed)
+        try:
+            t.clearSelection()
+            t.setRowCount(len(rows))
+            for r, p in enumerate(rows):
+                hp = f"{p['health']:.0f}" if p["health"] is not None else "—"
+                team = p.get("team")
+                vals = (p["name"], hp, str(team) if team else "—")
+                for c, v in enumerate(vals):
+                    item = t.item(r, c)
+                    if item is None:
+                        item = QTableWidgetItem(v)
+                        t.setItem(r, c, item)
+                    elif item.text() != v:
+                        item.setText(v)
+                    if c == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, p["steam_id"])
+                    elif c == 2:
+                        if team:
+                            br = brushes.get(team)
+                            if br is None:
+                                br = brushes[team] = QBrush(QColor(team_color(team)))
+                            item.setForeground(br)
+                        else:
+                            item.setData(Qt.ItemDataRole.ForegroundRole, None)
+                if p["steam_id"] == self.selected:
+                    t.selectRow(r)
+        finally:
+            hdr.setSectionResizeMode(1, RM.ResizeToContents)
+            hdr.setSectionResizeMode(2, RM.ResizeToContents)
+            t.blockSignals(False)
+            t.setUpdatesEnabled(True)
         sb.setValue(scroll)  # selectRow мог прокрутить список — возвращаем как было
 
     def refresh_all_table(self):
         if self.tabs.currentWidget() is not self.all_tab:
+            return
+        if getattr(self, "_menu_open", False):
+            self._table_dirty = True
             return
         q = self.all_search.text().strip().casefold()
         online = {p["steam_id"] for p in self.players}
@@ -341,6 +373,15 @@ class PlayersMixin:
         name = first.text()
         p = self.find_player(sid)
         menu = QMenu(self)
+        # кому относится меню — первой строкой: список игроков обновляется каждую секунду, и без неё не видно,
+        # на чьей строке открыто меню (пока меню и окна из него открыты, список не перестраивается)
+        nick = name if len(name) <= 40 else name[:39] + "…"
+        head = menu.addAction(f"{nick} · {sid}")
+        head.setEnabled(False)
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        menu.addSeparator()
         if p and p["x"] is not None:
             menu.addAction("📍 Показать на карте", lambda: self.center_on_sid(sid))
         if self.player_heat == sid:
@@ -355,13 +396,16 @@ class PlayersMixin:
                        lambda: QDesktopServices.openUrl(QUrl(f"https://steamcommunity.com/profiles/{sid}")))
         self.add_moderation_menu(menu, sid, name, p is not None)
         icons.apply_menu(menu)
-        menu.exec(table.viewport().mapToGlobal(pos))
-
-    def _tp_arg(self, p):
-        """Как назвать игрока в teleport: по нику в кавычках; если ник неоднозначный или с кавычкой — по SteamID."""
-        nm = str(p.get("name") or "")
-        dup = sum(1 for q in self.players if q.get("name") == nm) > 1
-        return f'"{nm}"' if nm and '"' not in nm and not dup else f'"{p["steam_id"]}"'
+        self._menu_open = True
+        try:
+            menu.exec(table.viewport().mapToGlobal(pos))     # пункты (и окна кика/бана) выполняются внутри
+        finally:
+            self._menu_open = False
+            menu.deleteLater()
+            if getattr(self, "_table_dirty", False):
+                self._table_dirty = False
+                self.refresh_table()
+                self.refresh_all_table()
 
     def _add_teleport_menu(self, menu, p):
         """«Телепортировать к…»: при наведении — список остальных игроков онлайн; выбранный игрок — цель."""
@@ -376,14 +420,6 @@ class PlayersMixin:
         sub.setStyleSheet("QMenu { menu-scrollable: 1; }")        # длинный список листается
         for q in others:
             sub.addAction(str(q.get("name") or q["steam_id"]), lambda q=q: self.teleport_player(p, q))
-
-    def teleport_player(self, who, to):
-        cmd = f"teleport {self._tp_arg(who)} {self._tp_arg(to)}"
-        if not self.console_ready() or self.chat_worker.send_command(cmd) is False:
-            self.on_console_lines([(time.time(), "Error", "Нет подключения к консоли сервера — команда не отправлена")])
-            self.statusBar().showMessage("Нет подключения к консоли сервера — телепорт не выполнен", 8000)
-            return
-        self.on_console_lines([(time.time(), "Cmd", cmd)])
 
     def center_on_sid(self, sid):
         p = self.find_player(sid)

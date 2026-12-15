@@ -24,10 +24,16 @@ BAN_TERMS = (             # (подпись, аргумент banid, для жу
 DELETE_WORD = "УДАЛИТЬ"
 
 
+def clean(text):
+    """Текст аргумента без того, что ломает разбор строки консолью сервера: кавычки -> ', обратный слэш -> /
+    (консоль Rust понимает \\" как кавычку внутри строки, и ник «abc\\» съедал закрывающую кавычку —
+    причина бана уезжала в срок), переводы строк и лишние пробелы -> один пробел."""
+    return " ".join(str(text or "").replace('"', "'").replace("\\", "/").split())
+
+
 def arg(text):
-    """Строка в кавычках для консоли сервера: кавычки и переводы строк внутри ломают разбор аргументов."""
-    s = " ".join(str(text or "").replace('"', "'").split())
-    return f'"{s}"'
+    """Строка в кавычках для консоли сервера."""
+    return f'"{clean(text)}"'
 
 
 def sid_ok(sid):
@@ -63,3 +69,57 @@ def cmd_deleteby(sid):
 def due_unmutes(mutes, now, online):
     """SteamID, у которых срок мута вышел и которые сейчас в сети (команда unmute работает только для них)."""
     return [sid for sid, until in (mutes or {}).items() if float(until or 0) <= now and sid in online]
+
+
+# Ответ сервера, по которому видно, что команда не выполнена. Ванильные mute/unmute при успехе молчат,
+# kick отвечает «Kicked: <ник>», banid — «Banned User: <SteamID> - "<ник>" for "<причина>"»,
+# entity.deleteby — «Deleted N entities»; при ошибке — «Player not found», «This doesn't appear to be
+# a 64bit steamid», «Command not found», текст исключения.
+FAIL_MARKERS = (
+    "not found", "no player", "can't find", "cannot find", "couldn't find", "could not", "unknown", "usage",
+    "invalid", "exception", "error", "failed", "doesn't appear", "not a valid", "permission", "denied",
+)
+
+
+def reply_failed(text, *known):
+    """True — в ответе сервера есть признак ошибки. known — ник, причина и т. п.: их текст не проверяется
+    (причина «not found in base» не должна выглядеть как ошибка)."""
+    t = str(text or "")
+    for k in sorted((str(x) for x in known if x), key=len, reverse=True):
+        t = t.replace(k, " ").replace(clean(k), " ")
+    t = t.casefold()
+    return any(m in t for m in FAIL_MARKERS)
+
+
+# Команды модерации, набранные вручную в окне «Консоль», тоже пишутся в журнал действий.
+CONSOLE_VERBS = {
+    "mute", "unmute", "kick", "kickall", "ban", "banid", "unban", "removeid", "teleport", "teleport2me",
+    "teleportany", "teleportpos", "teleport2marker", "teleport2owneditem", "teleport2autheditem",
+    "deleteby", "moderatorid", "ownerid", "removemoderator", "removeowner", "giveto",
+}
+_PREFIXES = ("global.", "entity.", "inventory.")
+
+
+def console_verb(cmd):
+    """Команда из окна «Консоль» -> её имя, если это действие над игроком (mute, kick, banid…), иначе None."""
+    parts = str(cmd or "").strip().split(None, 1)
+    if not parts:
+        return None
+    verb = parts[0].casefold()
+    for p in _PREFIXES:
+        if verb.startswith(p):
+            verb = verb[len(p):]
+            break
+    return verb if verb in CONSOLE_VERBS else None
+
+
+def console_target(cmd):
+    """Первый аргумент команды (обычно ник или SteamID игрока) — для журнала."""
+    parts = str(cmd or "").strip().split(None, 1)
+    if len(parts) < 2:
+        return ""
+    rest = parts[1].strip()
+    if rest[:1] == '"':
+        end = rest.find('"', 1)
+        return rest[1:end] if end > 0 else rest[1:]
+    return rest.split()[0]

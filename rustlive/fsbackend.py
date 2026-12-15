@@ -14,10 +14,33 @@ from pathlib import Path
 
 
 class Entry:
-    __slots__ = ("name", "is_dir", "size", "mtime")
+    """is_link — ссылка (symlink, в Windows ещё junction): не папка, внутрь не заходим и не удаляем
+    содержимое — оно лежит в другом месте, возможно вне папки сервера."""
+    __slots__ = ("name", "is_dir", "size", "mtime", "is_link")
 
-    def __init__(self, name, is_dir, size=0, mtime=0):
+    def __init__(self, name, is_dir, size=0, mtime=0, is_link=False):
         self.name, self.is_dir, self.size, self.mtime = name, bool(is_dir), int(size or 0), float(mtime or 0)
+        self.is_link = bool(is_link)
+        if self.is_link:
+            self.is_dir = False
+
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def is_link_path(path):
+    """Симлинк или junction (точка соединения Windows: Path.is_symlink() для неё — False, а is_dir() — True,
+    и рекурсивное удаление уходило по ней в чужую папку)."""
+    try:
+        if os.path.islink(path):
+            return True
+        isj = getattr(os.path, "isjunction", None)          # Python 3.12+
+        if isj is not None and isj(path):
+            return True
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)   # Windows, Python 3.11
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+    except (OSError, ValueError):
+        return False
 
 
 def proto_of(cfg):
@@ -81,7 +104,7 @@ class BaseFs:
     def delete_tree(self, path):
         for e in self.listdir(path):
             p = self.join(path, e.name)
-            if e.is_dir:
+            if e.is_dir and not e.is_link:
                 self.delete_tree(p)
             else:
                 self.remove_file(p)
@@ -92,6 +115,8 @@ class BaseFs:
         for e in self.listdir(path):
             p = self.join(path, e.name)
             r = f"{rel}/{e.name}" if rel else e.name
+            if e.is_link:
+                continue                                  # ссылки не скачиваем: их содержимое — в другом месте
             if e.is_dir:
                 yield from self.walk_files(p, r)
             else:
@@ -109,8 +134,9 @@ class LocalFs(BaseFs):
         return os.path.basename(os.path.normpath(p))
 
     def within(self, root, p):
-        r = os.path.normcase(os.path.abspath(root))
-        q = os.path.normcase(os.path.abspath(p))
+        # realpath раскрывает ссылки и junction: папка-ссылка внутри корня, ведущая наружу, — уже не «внутри»
+        r = os.path.normcase(os.path.realpath(root))
+        q = os.path.normcase(os.path.realpath(p))
         return q == r or q.startswith(r.rstrip(os.sep) + os.sep)
 
     def listdir(self, path):
@@ -120,11 +146,13 @@ class LocalFs(BaseFs):
         out = []
         for p in d.iterdir():
             try:
-                st = p.stat()
+                st = p.lstat()
             except OSError:
                 continue
-            is_dir = p.is_dir() and not p.is_symlink()      # ссылку на папку не раскрываем: удаление не должно выйти за корень
-            out.append(Entry(p.name, is_dir, 0 if is_dir else st.st_size, st.st_mtime))
+            link = is_link_path(p)
+            # ссылку на папку не раскрываем: удаление и скачивание не должны выйти за корень
+            is_dir = not link and stat.S_ISDIR(st.st_mode)
+            out.append(Entry(p.name, is_dir, 0 if (is_dir or link) else st.st_size, st.st_mtime, link))
         return out
 
     def exists(self, path):
@@ -141,8 +169,8 @@ class LocalFs(BaseFs):
         try:
             os.remove(path)
         except OSError:
-            if os.path.islink(path) or getattr(os.path, "isjunction", lambda _p: False)(path):
-                os.rmdir(path)                              # ссылка на папку в Windows удаляется как папка
+            if is_link_path(path):
+                os.rmdir(path)                              # ссылка на папку в Windows удаляется как папка (сама ссылка)
             else:
                 raise
 
@@ -195,9 +223,25 @@ CERT_HINT = ("Сертификат FTPS-сервера не прошёл про�
              "включите «Доверять сертификату сервера» в «Настройках» → «Папка сервера».")
 
 
+class ReuseFTP_TLS(ftplib.FTP_TLS):
+    """FTPS, у которого канал данных продолжает TLS-сессию управляющего соединения. Многие серверы (FileZilla
+    Server, vsftpd с require_ssl_reuse) иначе отказывают: «425 TLS session of data connection not resumed»,
+    а стандартный ftplib сессию не передаёт."""
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            try:
+                conn = self.context.wrap_socket(conn, server_hostname=self.host, session=self.sock.session)
+            except Exception:
+                conn.close()
+                raise
+        return conn, size
+
+
 class FtpFs(BaseFs):
     def __init__(self, host, port=21, user="", password="", tls=False, timeout=20, trust=False):
-        self.ftp = ftplib.FTP_TLS(context=tls_context(trust), timeout=timeout) if tls else ftplib.FTP(timeout=timeout)
+        self.ftp = ReuseFTP_TLS(context=tls_context(trust), timeout=timeout) if tls else ftplib.FTP(timeout=timeout)
         try:
             self.ftp.connect(host, int(port or 21))
             if tls:
@@ -228,7 +272,8 @@ class FtpFs(BaseFs):
                 if t in ("cdir", "pdir") or name in (".", ".."):
                     continue
                 if safe_name(name):
-                    out.append(Entry(name, t == "dir", facts.get("size") or 0, _mdtm(facts.get("modify", ""))))
+                    link = "symlink" in t.lower() or t.lower().startswith("os.unix=slink")
+                    out.append(Entry(name, t == "dir", facts.get("size") or 0, _mdtm(facts.get("modify", "")), link))
             return out
         except ftplib.error_perm as e:
             if not str(e).startswith(("500", "501", "502", "504")):
@@ -340,7 +385,8 @@ class SftpFs(BaseFs):
                 pass
 
     def listdir(self, path):
-        return [Entry(a.filename, stat.S_ISDIR(a.st_mode or 0), a.st_size or 0, a.st_mtime or 0)
+        return [Entry(a.filename, stat.S_ISDIR(a.st_mode or 0), a.st_size or 0, a.st_mtime or 0,
+                      stat.S_ISLNK(a.st_mode or 0))
                 for a in self.sftp.listdir_attr(path) if safe_name(a.filename)]
 
     def exists(self, path):

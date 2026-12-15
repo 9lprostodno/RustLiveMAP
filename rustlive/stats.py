@@ -307,6 +307,21 @@ def rotate_backups(bdir):
                 pass
 
 
+# Признаки настоящей порчи файла базы. Всё остальное (файл занят другой программой, нет прав, диск) —
+# не повод откладывать базу в сторону: раньше «database is locked» при смене схемы превращал рабочую базу
+# в .corrupt и программа начинала с пустой статистики.
+CORRUPT_MARKERS = ("file is not a database", "malformed", "file is encrypted")
+
+
+class StatsOpenError(RuntimeError):
+    """База статистики не открылась, но не испорчена (занята, нет доступа): окно предложит повторить."""
+
+
+def is_corrupt_error(e):
+    msg = str(e).lower()
+    return any(m in msg for m in CORRUPT_MARKERS)
+
+
 class StatsDB(TeamsStore, SamplesStore, DerivedStore):
     # SQLite-хранилище одного сервера. Основное соединение под RLock: пишет ConsoleWorker (live), лёгкие чтения UI.
     # Тяжёлые чтения (summary, «Все игроки» по датам) — в BgReader на отдельном соединении.
@@ -341,11 +356,26 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         self._last_seed = None
         self.names = {}
         self.wipes = []
-        self.db = self._open()
-        if self._need_derive:
-            self.rebuild_derived()
-            self._need_derive = False
-        self._load_state()
+        self.db = None
+        for attempt in (1, 2):
+            try:
+                self.db = self._connect_db()
+                if self._need_derive:
+                    self.rebuild_derived()
+                    self._need_derive = False
+                self._load_state()
+                break
+            except (sqlite3.Error, OSError) as e:
+                self._close_db()
+                if attempt == 1 and isinstance(e, sqlite3.DatabaseError) and is_corrupt_error(e):
+                    try:
+                        self._set_aside(e)          # испорченный файл — в сторону, начинаем новую базу
+                    except OSError as e2:
+                        self.bg.close(0.5)
+                        raise StatsOpenError(self._open_hint(e2)) from e
+                    continue
+                self.bg.close(0.5)
+                raise StatsOpenError(self._open_hint(e)) from e
         try:
             self._auto_backup()
         except Exception as e:
@@ -360,21 +390,46 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                 log_error(f"ready_cb: {e}")
 
     # ---- открытие / схема ----
-    def _open(self):
-        try:
-            return self._connect_db()
-        except sqlite3.DatabaseError as e:
-            log_error(f"БД статистики повреждена ({e}) — переименована в .corrupt")
+    def _close_db(self):
+        db, self.db = self.db, None
+        if db is not None:
             try:
-                self.path.replace(self.path.with_suffix(f".corrupt-{int(time.time())}"))
-            except OSError:
+                db.close()
+            except Exception:
                 pass
-            for ext in ("-wal", "-shm"):              # хвосты журнала старой базы нельзя применять к новой
+
+    def _open_hint(self, e):
+        msg = str(e)
+        low = msg.lower()
+        if "locked" in low or "busy" in low:
+            why = ("Файл базы занят другой программой (просмотрщик SQLite, антивирус, резервное копирование "
+                   "или ещё не закрывшаяся копия Rust Live Map)")
+        elif "unable to open" in low or "readonly" in low or "permission" in low or "access" in low:
+            why = "Нет доступа к файлу базы или папке (права, папка только для чтения)"
+        elif "disk" in low or "full" in low or "i/o" in low:
+            why = "Ошибка диска (нет места или диск недоступен)"
+        else:
+            why = "Ошибка SQLite"
+        return f"{why}.\nФайл: {self.path}\nОшибка: {msg}"
+
+    def _set_aside(self, e):
+        """База действительно испорчена: файл и хвосты журнала (-wal, -shm) — в сторону под именем .corrupt-<время>
+        (с хвостами её ещё можно попробовать восстановить); к новой базе старый журнал применять нельзя."""
+        bad = self.path.with_suffix(f".corrupt-{int(time.time())}")
+        log_error(f"БД статистики повреждена ({e}) — отложена как {bad.name}")
+        if self.path.exists():
+            self.path.replace(bad)
+        for ext in ("-wal", "-shm"):
+            tail = Path(str(self.path) + ext)
+            if not tail.exists():
+                continue
+            try:
+                tail.replace(Path(str(bad) + ext))
+            except OSError:
                 try:
-                    Path(str(self.path) + ext).unlink()
+                    tail.unlink()
                 except OSError:
                     pass
-            return self._connect_db()
 
     _need_derive = False
 
@@ -391,6 +446,13 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
 
     def _connect_db(self):
         db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
+        try:
+            return self._prepare_db(db)
+        except BaseException:
+            db.close()
+            raise
+
+    def _prepare_db(self, db):
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
         ver = db.execute("PRAGMA user_version").fetchone()[0]
@@ -451,11 +513,15 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                       self.db.execute("SELECT id, seed, world, start_ts FROM wipes ORDER BY start_ts, id")]
         self._starts = [w["start"] for w in self.wipes]
 
-    def close(self):
-        self.bg.close()
+    def close(self, wait=0.5):
+        """wait — сколько ждать фоновые чтение и копию. Они работают своими соединениями, поэтому базу можно
+        закрыть и не дождавшись их: при смене сервера окно не замирает на секунды (раньше — до 8 с).
+        При выходе из программы окно уже скрыто, там ждём дольше. Недописанная копия (.part) удалится
+        при следующем открытии."""
+        self.bg.close(wait)
         t = self._bk_thread
         if t is not None:
-            t.join(5.0)                  # не успела — .part удалится при следующем запуске
+            t.join(wait)
         with self.lock:
             try:
                 self.heat_flush(True)
@@ -498,7 +564,8 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             return dst
 
     def backup(self, tag="manual"):
-        """Синхронная копия (перед опасными операциями и по кнопке): блокирует запись на время копирования."""
+        """Синхронная копия основным соединением: блокирует запись на время копирования.
+        Перед опасными операциями теперь делается backup_snapshot — он запись не останавливает."""
         with self.lock:
             return self._backup_to(self.db, tag)
 
@@ -562,45 +629,53 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
 
     def note_seed(self, ts, seed, world=None, live=False):
         # Сид карты определяет вайп. Тот же сид — тот же вайп (ежедневный рестарт вайпом не считается).
-        seed = str(seed)
+        # Изменения — одной транзакцией (перенос начала вайпа = 3 шага; сбой посередине оставлял события
+        # в одном вайпе, а начало — в другом). Сообщение окну о новом вайпе — после фиксации.
         with self.lock:
-            if seed == self._last_seed and self._wipe_at(ts) is not None:
-                return
-            cur = self._wipe_at(ts)
-            if cur and cur["seed"] == seed:
-                self._last_seed = seed
-                return
-            same = next((w for w in self.wipes if w["seed"] == seed), None)
-            if same:
-                # нашли начало уже известного вайпа раньше, чем думали
-                if ts < same["start"] and (cur is None or cur["seed"] is None or cur["start"] < ts):
-                    old = same["start"]
-                    self.db.execute("UPDATE wipes SET start_ts=? WHERE id=?", (ts, same["id"]))
-                    self.db.execute("UPDATE events SET wipe_id=? WHERE ts>=? AND ts<?", (same["id"], ts, old))
-                    self._reload_wipes()
-                    self.rebuild_derived()
-                self._last_seed = seed
-                return
-            if cur is not None and cur["seed"] is None:
-                # первый встреченный сид: возможно, «неизвестный» кусок — это начало того же вайпа
-                last = self.db.execute("SELECT MAX(ts) FROM events WHERE wipe_id=?", (cur["id"],)).fetchone()[0]
-                if last is not None and wipe_month(last) == wipe_month(ts):
-                    self.db.execute("UPDATE wipes SET seed=?, world=? WHERE id=?", (seed, world, cur["id"]))
-                    self._reload_wipes()
-                    self._last_seed = seed
-                    return
-            had_seeded = any(w["seed"] for w in self.wipes)
-            c = self.db.execute("INSERT INTO wipes(seed, world, start_ts) VALUES(?, ?, ?)", (seed, world, ts))
-            self._reload_wipes()
+            with self._atomic("sp_seed"):
+                new = self._note_seed(ts, str(seed), world)
+        if new is not None and live and self.wipe_cb:
+            try:
+                self.wipe_cb(*new)
+            except Exception as e:
+                log_error(f"wipe_cb: {e}")
+
+    def _note_seed(self, ts, seed, world):
+        """-> (id, сид, размер) нового текущего вайпа после прежнего с сидом, иначе None."""
+        if seed == self._last_seed and self._wipe_at(ts) is not None:
+            return
+        cur = self._wipe_at(ts)
+        if cur and cur["seed"] == seed:
             self._last_seed = seed
-            self.version += 1
-            self.epoch += 1
-            if self.current_wipe()["id"] == c.lastrowid:
-                if live and had_seeded and self.wipe_cb:
-                    try:
-                        self.wipe_cb(c.lastrowid, seed, world)
-                    except Exception as e:
-                        log_error(f"wipe_cb: {e}")
+            return
+        same = next((w for w in self.wipes if w["seed"] == seed), None)
+        if same:
+            # нашли начало уже известного вайпа раньше, чем думали
+            if ts < same["start"] and (cur is None or cur["seed"] is None or cur["start"] < ts):
+                old = same["start"]
+                self.db.execute("UPDATE wipes SET start_ts=? WHERE id=?", (ts, same["id"]))
+                self.db.execute("UPDATE events SET wipe_id=? WHERE ts>=? AND ts<?", (same["id"], ts, old))
+                self._reload_wipes()
+                self.rebuild_derived()
+            self._last_seed = seed
+            return
+        if cur is not None and cur["seed"] is None:
+            # первый встреченный сид: возможно, «неизвестный» кусок — это начало того же вайпа
+            last = self.db.execute("SELECT MAX(ts) FROM events WHERE wipe_id=?", (cur["id"],)).fetchone()[0]
+            if last is not None and wipe_month(last) == wipe_month(ts):
+                self.db.execute("UPDATE wipes SET seed=?, world=? WHERE id=?", (seed, world, cur["id"]))
+                self._reload_wipes()
+                self._last_seed = seed
+                return
+        had_seeded = any(w["seed"] for w in self.wipes)
+        c = self.db.execute("INSERT INTO wipes(seed, world, start_ts) VALUES(?, ?, ?)", (seed, world, ts))
+        self._reload_wipes()
+        self._last_seed = seed
+        self.version += 1
+        self.epoch += 1
+        if self.current_wipe()["id"] == c.lastrowid and had_seeded:
+            return c.lastrowid, seed, world
+        return None
 
     # ---- период ----
     def set_period(self, period):
@@ -658,91 +733,110 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
             start = lo or 0
         return start, end
 
+    # Операции над вайпами: проверка — под блокировкой; копия базы перед изменением — без неё (снимок своим
+    # соединением, запись консоли на время копирования не останавливается); затем снова под блокировкой —
+    # повторная проверка (за время копирования мог начаться новый вайп) и само изменение вместе с пересчётом
+    # производных таблиц одной транзакцией: сбой посередине больше не оставляет события без сессий и счётчиков.
+    def _split_target(self, ts):
+        w = self._wipe_at(ts)
+        if w is None:
+            w = next((x for x in self.wipes if x["seed"] is None and x["start"] <= 0), None)
+        if w is None:
+            return "в этот момент вайпа нет", None
+        if w is self.wipes[-1]:
+            return "текущий вайп делить нельзя: его границу определяет сид карты", None
+        start, end = self.wipe_span(w)
+        if ts <= start or (end is not None and ts >= end):
+            return "граница должна лежать внутри вайпа", None
+        return None, w
+
     def split_wipe(self, ts):
         """Ставит границу вайпа в момент ts: вайп, внутри которого ts, делится на два. Новый кусок без сида.
         -> текст ошибки или None."""
         with self.lock:
-            w = self._wipe_at(ts)
-            if w is None:
-                w = next((x for x in self.wipes if x["seed"] is None and x["start"] <= 0), None)
-            if w is None:
-                return "в этот момент вайпа нет"
-            if w is self.wipes[-1]:
-                return "текущий вайп делить нельзя: его границу определяет сид карты"
-            start, end = self.wipe_span(w)
-            if ts <= start or (end is not None and ts >= end):
-                return "граница должна лежать внутри вайпа"
-            self.backup("before-split")
+            err, _w = self._split_target(ts)
+        if err:
+            return err
+        self.backup_snapshot("before-split")
+        with self.lock:
+            err, w = self._split_target(ts)
+            if err:
+                return err
             try:
-                self.db.execute("BEGIN")
-                c = self.db.execute("INSERT INTO wipes(seed, world, start_ts) VALUES(NULL, ?, ?)", (w["world"], ts))
-                self.db.execute("UPDATE events SET wipe_id=? WHERE wipe_id=? AND ts>=?", (c.lastrowid, w["id"], ts))
-                self.db.execute("COMMIT")
+                with self._atomic("sp_split") as db:
+                    c = db.execute("INSERT INTO wipes(seed, world, start_ts) VALUES(NULL, ?, ?)", (w["world"], ts))
+                    db.execute("UPDATE events SET wipe_id=? WHERE wipe_id=? AND ts>=?", (c.lastrowid, w["id"], ts))
+                    self._reload_wipes()
+                    self.rebuild_derived()
             except Exception as e:
-                try:
-                    self.db.execute("ROLLBACK")
-                except Exception:
-                    pass
                 return str(e)
-            self._reload_wipes()
-            self.rebuild_derived()
             self.version += 1
+        return None
+
+    def _delete_target(self, wid):
+        w = next((x for x in self.wipes if x["id"] == wid), None)
+        if w is None:
+            return "такого вайпа нет"
+        if w is self.wipes[-1]:
+            return "текущий вайп удалять нельзя: его определяет сид карты (очистить его можно в «Очистить статистику»)"
         return None
 
     def delete_wipe(self, wid):
         """Удаляет вайп вместе со всеми его данными (события, heat). Текущий вайп удалить нельзя. -> текст ошибки или None."""
         with self.lock:
-            w = next((x for x in self.wipes if x["id"] == wid), None)
-            if w is None:
-                return "такого вайпа нет"
-            if w is self.wipes[-1]:
-                return "текущий вайп удалять нельзя: его определяет сид карты (очистить его можно в «Очистить статистику»)"
-            self.backup("before-delete")
+            err = self._delete_target(wid)
+        if err:
+            return err
+        self.backup_snapshot("before-delete")
+        with self.lock:
+            err = self._delete_target(wid)
+            if err:
+                return err
             try:
-                self.db.execute("BEGIN")
-                for tbl in ("events",) + HEAT_TABLES:
-                    self.db.execute(f"DELETE FROM {tbl} WHERE wipe_id=?", (wid,))
-                self.db.execute("DELETE FROM wipes WHERE id=?", (wid,))
-                self.db.execute("COMMIT")
+                with self._atomic("sp_delete") as db:
+                    for tbl in ("events",) + HEAT_TABLES:
+                        db.execute(f"DELETE FROM {tbl} WHERE wipe_id=?", (wid,))
+                    db.execute("DELETE FROM wipes WHERE id=?", (wid,))
+                    self.drop_derived(wid)
+                    self._reload_wipes()
             except Exception as e:
-                try:
-                    self.db.execute("ROLLBACK")
-                except Exception:
-                    pass
                 return str(e)
-            self.drop_derived(wid)
             if self.view_wipe == wid:
                 self.view_wipe = None
-            self._reload_wipes()
             self.version += 1
             self.epoch += 1
         return None
 
+    def _merge_target(self, wid):
+        i = next((k for k, x in enumerate(self.wipes) if x["id"] == wid), None)
+        if i is None or i == 0:
+            return "предыдущего вайпа нет", None, None
+        w, prev = self.wipes[i], self.wipes[i - 1]
+        if w["seed"] is not None or w["start"] <= 0:
+            return "слить можно только вайп без сида, созданный вручную", None, None
+        if w is self.wipes[-1]:
+            return "текущий вайп сливать нельзя", None, None
+        return None, w, prev
+
     def merge_wipe_back(self, wid):
         """Убирает границу вайпа без сида (созданную вручную): его события уходят в предыдущий вайп."""
         with self.lock:
-            i = next((k for k, x in enumerate(self.wipes) if x["id"] == wid), None)
-            if i is None or i == 0:
-                return "предыдущего вайпа нет"
-            w, prev = self.wipes[i], self.wipes[i - 1]
-            if w["seed"] is not None or w["start"] <= 0:
-                return "слить можно только вайп без сида, созданный вручную"
-            if w is self.wipes[-1]:
-                return "текущий вайп сливать нельзя"
-            self.backup("before-merge")
+            err, _w, _p = self._merge_target(wid)
+        if err:
+            return err
+        self.backup_snapshot("before-merge")
+        with self.lock:
+            err, _w, prev = self._merge_target(wid)
+            if err:
+                return err
             try:
-                self.db.execute("BEGIN")
-                self.db.execute("UPDATE events SET wipe_id=? WHERE wipe_id=?", (prev["id"], wid))
-                self.db.execute("DELETE FROM wipes WHERE id=?", (wid,))
-                self.db.execute("COMMIT")
+                with self._atomic("sp_merge") as db:
+                    db.execute("UPDATE events SET wipe_id=? WHERE wipe_id=?", (prev["id"], wid))
+                    db.execute("DELETE FROM wipes WHERE id=?", (wid,))
+                    self._reload_wipes()
+                    self.rebuild_derived()
             except Exception as e:
-                try:
-                    self.db.execute("ROLLBACK")
-                except Exception:
-                    pass
                 return str(e)
-            self._reload_wipes()
-            self.rebuild_derived()
             self.version += 1
         return None
 
@@ -976,17 +1070,11 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
                 "SET ts=max(ts, excluded.ts)", (ev.a, ev.ip, ts))
 
     def _txn(self, fn):
+        """fn() одной транзакцией. Откат возвращает и кэши в памяти (открытые сессии, ники, вайпы):
+        раньше после отката пачки строк выход Алисы мог закрыть сессию Боба."""
         with self.lock:
-            self.db.execute("BEGIN")
-            try:
+            with self._atomic("sp_txn"):
                 fn()
-                self.db.execute("COMMIT")
-            except Exception:
-                try:
-                    self.db.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
             self.version += 1
 
     def apply_live(self, ts, msgs):
@@ -996,19 +1084,12 @@ class StatsDB(TeamsStore, SamplesStore, DerivedStore):
         self._txn(run)
 
     def clear(self, wipe_id=None):
-        # wipe_id=None — всё; иначе только события этого вайпа. Перед очисткой — автоматический бэкап.
+        # wipe_id=None — всё; иначе только события этого вайпа. Перед очисткой — автоматический бэкап
+        # (снимком своим соединением: запись консоли на время копирования не останавливается).
+        self.backup_snapshot("before-clear")
         with self.lock:
-            self.backup("before-clear")
-            self.db.execute("BEGIN")
-            try:
+            with self._atomic("sp_clear"):                  # сбой — откат и ники/вайпы в памяти как в базе
                 self._clear_rows(wipe_id)
-                self.db.execute("COMMIT")
-            except Exception:
-                try:
-                    self.db.execute("ROLLBACK")          # иначе транзакция осталась бы открытой и сломала бы все записи
-                except Exception:
-                    pass
-                raise
             self._reload_wipes()
             self.version += 1
             self.epoch += 1

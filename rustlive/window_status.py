@@ -155,6 +155,8 @@ class StatusMixin:
             self.chat_worker.link_changed.connect(self._w_link)
             self.chat_worker.host_seen.connect(self._w_host)
             self.chat_worker.mod_result.connect(self._w_mod_result)
+            self.chat_worker.mod_reply.connect(self._w_mod_reply)
+            self.chat_worker.mod_done.connect(self._w_mod_done)
             self.chat_worker.start()
 
         # значок вилки, а не ⏹: квадрат стоит у «Остановить сервер» рядом, и в узком окне, где остаются одни значки,
@@ -252,8 +254,16 @@ class StatusMixin:
         if not self._stale_signal():
             self.on_host_seen(host)
 
-    def _w_mod_result(self, note, ok):
-        self.on_mod_result(note, ok)
+    # итог модерации принимаем и от уже остановленного потока: номер действия уникален, а журнал должен
+    # узнать, что действие не выполнено или выполнено, даже если окно успело переподключиться
+    def _w_mod_result(self, aid, note, ok):
+        self.on_mod_result(aid, note, ok)
+
+    def _w_mod_reply(self, aid, cmd, text):
+        self.on_mod_reply(aid, cmd, text)
+
+    def _w_mod_done(self, aid):
+        self.on_mod_done(aid)
 
     def console_ready(self):
         """Консоль сервера подключена прямо сейчас: флаг ставит удачное подключение (RCON принял пароль),

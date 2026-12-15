@@ -10,6 +10,7 @@ from . import icons
 from .config import (
     ARCHIVE_DIR,
     load_profile,
+    log_error,
     new_profile,
     pdir,
     save_config,
@@ -29,6 +30,7 @@ from .periods import (
 )
 from .heat import HEAT_FLUSH, HEAT_LIVE_FLUSH
 from .stats import (
+    StatsOpenError,
     open_stats_store,
 )
 
@@ -87,7 +89,29 @@ class ProfilesMixin:
                 pass
             setattr(self, attr, None)
 
+    def open_store_or_ask(self, back_text=None):
+        """База статистики активного профиля. Если она занята другой программой или нет доступа — окно
+        «Повторить / …» (рабочую базу при этом не трогаем). None — пользователь не стал повторять."""
+        while True:
+            try:
+                return open_stats_store(self.cfg)
+            except StatsOpenError as e:
+                log_error(f"База статистики не открылась: {e}")
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("База статистики не открылась")
+                box.setText(f"Не удалось открыть статистику сервера «{self.profile_name()}».")
+                box.setInformativeText(f"{e}\n\nЗакройте программу, которая держит файл, и нажмите «Повторить». "
+                                       "Статистика не удалена и не изменена.")
+                retry = box.addButton("Повторить", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton(back_text or "Выход", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(retry)
+                box.exec()
+                if box.clickedButton() is not retry:
+                    return None
+
     def switch_profile(self, pid):
+        old = self.cfg.get("active_profile")
         self.close_profile_windows()
         self.stop_rcon()
         save_config(self.cfg)            # текущие серверные настройки -> в запись старого профиля
@@ -95,9 +119,18 @@ class ProfilesMixin:
         load_profile(self.cfg, pid)
         set_active_profile(pid)
         save_config(self.cfg)
-        self.open_profile_state()
+        store = self.open_store_or_ask("Вернуться к прежнему серверу")
+        if store is None and old and old != pid:
+            load_profile(self.cfg, old)
+            set_active_profile(old)
+            save_config(self.cfg)
+            store = self.open_store_or_ask()
+        if store is None:
+            self.finish_exit()
+            return
+        self.open_profile_state(store)
 
-    def open_profile_state(self):
+    def open_profile_state(self, store=None):
         # всё, что зависит от профиля: БД статистики, карта, позиции, шкафы, чат
         for d in list(self.team_dialogs.values()):       # окна команд старого сервера
             try:
@@ -106,7 +139,7 @@ class ProfilesMixin:
                 pass
         self.team_dialogs.clear()
         self._teams_sig = None
-        self.log_store = open_stats_store(self.cfg)
+        self.log_store = store if store is not None else open_stats_store(self.cfg)
         self.attach_store()
         self.players, self.bases = [], []
         self._players_stale = False
@@ -123,6 +156,7 @@ class ProfilesMixin:
         self.chat_view.clear()
         self.clear_console()
         self.news_reload()                               # у каждого сервера своя лента новостей
+        self._actions_changed()                          # журнал действий: «Только этот сервер» — уже новый
         self._search_token += 1
         self.chat_search.clear()
         self.load_chat_history()
@@ -190,7 +224,11 @@ class ProfilesMixin:
         load_profile(self.cfg, nxt)
         set_active_profile(nxt)
         save_config(self.cfg)
-        self.open_profile_state()
+        store = self.open_store_or_ask()
+        if store is None:
+            self.finish_exit()
+            return
+        self.open_profile_state(store)
 
     # ---------- период статистики ----------
     def fill_periods(self, force=False):
